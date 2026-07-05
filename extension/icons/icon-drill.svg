@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- DramaDrill logo mark: cordless-drill silhouette only (no wordmark), amber -->
+  <g transform="translate(-15 4) scale(1.12)" fill="#d97706">
+    <!-- motor housing / body -->
+    <rect x="24" y="16" width="62" height="34" rx="11"/>
+    <!-- chuck collar -->
+    <rect x="84" y="24" width="12" height="18" rx="2"/>
+    <!-- drill bit shaft -->
+    <rect x="95" y="30" width="23" height="6" rx="1"/>
+    <!-- bit tip -->
+    <polygon points="117,28 127,33 117,38"/>
+    <!-- pistol grip -->
+    <polygon points="43,47 65,47 57,92 35,92"/>
+    <!-- trigger nub -->
+    <polygon points="65,50 74,55 65,60"/>
+    <!-- battery pack base -->
+    <rect x="27" y="86" width="36" height="14" rx="3"/>
+  </g>
+</svg>

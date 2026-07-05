@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DramaDrill Tutor</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    /* ── Theme tokens ──────────────────────────────────────────────────────
+       Light is the default (:root). Dark overrides via [data-theme="dark"],
+       set on <html> by options.js and stored in chrome.storage (dramadrill_theme)
+       so the popup picks up the same choice. */
+    :root {
+      --bg: #faf9f7;
+      --surface: #ffffff;
+      --surface-2: #f4f2ee;
+      --surface-hover: #f0ede8;
+      --surface-hover-2: #f5f1ea;
+      --border: #e6e2db;
+      --border-strong: #d8d3ca;
+      --text: #2a2a2e;
+      --text-heading: #1a1a1f;
+      --text-muted: #6b6b78;
+      --text-muted-2: #77778a;
+      --text-faint: #9a9aa5;
+      --text-faintest: #b7b7c2;
+      --accent: #b45309;
+      --accent-hover: #92400e;
+      --accent-btn: #d97706;
+      --accent-btn-hover: #b45309;
+      --accent-border-hover: #d97706;
+      --accent-soft-bg: rgba(217,119,6,0.12);
+      --accent-soft-border: rgba(217,119,6,0.30);
+      --accent-active-bg: #fef3c7;
+      --accent-active-text: #92400e;
+      --code-text: #b45309;
+      --btn-bg: #f4f2ee;
+      --btn-text: #55555f;
+      --btn-border: #d8d3ca;
+      --btn-hover-bg: #ebe7e0;
+      --status-ok: #16a34a;
+      --status-error: #dc2626;
+      --acc-good-bg: #dcfce7; --acc-good-text: #15803d;
+      --acc-mid-bg: #fef3c7;  --acc-mid-text: #b45309;
+      --acc-bad-bg: #fee2e2;  --acc-bad-text: #b91c1c;
+      --acc-none-bg: #f0ede8; --acc-none-text: #9a9aa5;
+    }
+    :root[data-theme="dark"] {
+      --bg: #0b0b10;
+      --surface: #12121e;
+      --surface-2: #0f0f1a;
+      --surface-hover: #1a1a2e;
+      --surface-hover-2: #14142a;
+      --border: #1e1e30;
+      --border-strong: #2a2a40;
+      --text: #e0e0e0;
+      --text-heading: #f2ead9;
+      --text-muted: #8a8aa8;
+      --text-muted-2: #7c7c9a;
+      --text-faint: #6a6a72;
+      --text-faintest: #3a3a5a;
+      --accent: #fbbf24;
+      --accent-hover: #fcd34d;
+      --accent-btn: #d97706;
+      --accent-btn-hover: #f59e0b;
+      --accent-border-hover: #b45309;
+      --accent-soft-bg: rgba(217,119,6,0.15);
+      --accent-soft-border: rgba(217,119,6,0.38);
+      --accent-active-bg: #5a3a0a;
+      --accent-active-text: #ffe9c2;
+      --code-text: #fcd34d;
+      --btn-bg: #1e1e30;
+      --btn-text: #a0a0c0;
+      --btn-border: #2a2a40;
+      --btn-hover-bg: #252540;
+      --status-ok: #4ade80;
+      --status-error: #f87171;
+      --acc-good-bg: #052e16; --acc-good-text: #4ade80;
+      --acc-mid-bg: #2d2400;  --acc-mid-text: #fbbf24;
+      --acc-bad-bg: #2d0a0a;  --acc-bad-text: #f87171;
+      --acc-none-bg: #16161f; --acc-none-text: #6a6a72;
+    }
+
+    body {
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      font-size: 14px;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      transition: background 0.2s, color 0.2s;
+    }
+
+    /* ── Theme toggle (top-right) ──────────────────────────────────────── */
+    .theme-toggle {
+      position: fixed; top: 16px; right: 20px; z-index: 50;
+      width: 34px; height: 34px; border-radius: 9px;
+      background: var(--surface); border: 1px solid var(--border);
+      color: var(--text); font-size: 16px; line-height: 1; cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      transition: background 0.15s, border-color 0.15s, transform 0.1s;
+    }
+    .theme-toggle:hover { border-color: var(--accent-border-hover); background: var(--surface-hover); }
+    .theme-toggle:active { transform: scale(0.93); }
+
+    /* ── Left nav ──────────────────────────────────────────────────────── */
+    .sidebar {
+      width: 220px;
+      flex-shrink: 0;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      min-height: 100vh;
+      padding: 22px 14px;
+      position: sticky;
+      top: 0;
+      align-self: flex-start;
+    }
+    .brand { padding: 0 8px 22px; }
+    .brand .logo { font-size: 18px; font-weight: 700; color: var(--accent); display: flex; align-items: center; gap: 8px; }
+    .brand .logo img { width: 22px; height: 22px; display: block; }
+    .brand .tagline { font-size: 11px; color: var(--text-faint); margin-top: 4px; }
+
+    .nav-btn {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      text-align: left;
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      font-size: 14px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      margin-bottom: 4px;
+      transition: background 0.15s, color 0.15s;
+    }
+    .nav-btn:hover { background: var(--surface-hover); color: var(--text); }
+    .nav-btn.active { background: var(--accent-active-bg); color: var(--accent-active-text); }
+    .nav-btn .icon { font-size: 15px; }
+
+    /* ── Main content ──────────────────────────────────────────────────── */
+    .main { flex: 1; min-width: 0; padding: 28px 32px 60px; max-width: 1080px; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px 28px;
+      margin-bottom: 20px;
+    }
+
+    h1 { font-size: 20px; font-weight: 700; color: var(--text-heading); margin-bottom: 4px; }
+    .page-sub { font-size: 13px; color: var(--text-faint); margin-bottom: 22px; }
+
+    h2 { font-size: 15px; font-weight: 600; color: var(--accent); margin-bottom: 20px; }
+
+    .field { margin-bottom: 22px; }
+    .field:last-child { margin-bottom: 0; }
+    .field > label {
+      display: block; font-size: 12px; font-weight: 600;
+      text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--text-muted-2); margin-bottom: 10px;
+    }
+
+    .radio-group { display: flex; flex-direction: column; gap: 6px; }
+    .radio-opt {
+      display: flex; align-items: center; gap: 10px;
+      padding: 9px 14px; border: 1.5px solid var(--border); border-radius: 8px;
+      cursor: pointer; transition: border-color 0.15s, background 0.15s;
+      font-size: 13px; color: var(--text);
+    }
+    .radio-opt:hover { border-color: var(--accent-border-hover); }
+    .radio-opt input[type="radio"] { accent-color: var(--accent-btn); }
+    .radio-opt input[type="radio"]:checked ~ .opt-label { color: var(--text); }
+    .level-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .opt-label { font-weight: 500; }
+    .opt-desc { font-size: 12px; color: var(--text-faint); margin-left: auto; text-align: right; }
+
+    /* ── Compact Study Setup: Language / Level / Quiz Mode side by side ──── */
+    .settings-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-bottom: 22px; align-items: start; }
+    .settings-row .field { margin-bottom: 0; }
+    /* one level per line inside its narrow column */
+    .settings-row .level-grid { grid-template-columns: 1fr; }
+    /* stack each option's description under its label so long labels don't crowd */
+    .settings-row .radio-opt { flex-wrap: wrap; }
+    .settings-row .radio-opt .opt-desc { flex-basis: 100%; margin-left: 0; padding-left: 24px; text-align: left; margin-top: 2px; }
+    @media (max-width: 780px) { .settings-row { grid-template-columns: 1fr; } }
+
+    .input-row { display: flex; gap: 8px; align-items: center; }
+    input[type="text"], input[type="password"] {
+      flex: 1; background: var(--surface-2); border: 1.5px solid var(--border);
+      border-radius: 6px; padding: 8px 12px; color: var(--text);
+      font-size: 13px; font-family: monospace; outline: none;
+      transition: border-color 0.15s;
+    }
+    input[type="text"]:focus, input[type="password"]:focus { border-color: var(--accent-border-hover); }
+
+    select {
+      background: var(--surface-2); border: 1.5px solid var(--border); border-radius: 6px;
+      color: var(--text); font-size: 13px; padding: 6px 10px; outline: none;
+      cursor: pointer;
+    }
+
+    .btn {
+      background: var(--btn-bg); color: var(--btn-text); border: 1px solid var(--btn-border);
+      border-radius: 6px; padding: 8px 14px; font-size: 13px;
+      cursor: pointer; white-space: nowrap; transition: background 0.15s;
+    }
+    .btn:hover { background: var(--btn-hover-bg); color: var(--text); }
+    .btn:disabled { opacity: 0.5; cursor: default; }
+
+    .btn-primary {
+      background: var(--accent-btn); color: #fff; border: none; border-radius: 8px;
+      padding: 10px 24px; font-size: 14px; font-weight: 500;
+      cursor: pointer; transition: background 0.15s;
+    }
+    .btn-primary:hover { background: var(--accent-btn-hover); }
+
+    .status-msg { font-size: 12px; margin-top: 8px; height: 16px; }
+    .status-ok { color: var(--status-ok); }
+    .status-error { color: var(--status-error); }
+    .status-info { color: var(--accent); }
+
+    .section-header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+    .section-header h2 { margin-bottom: 0; }
+    .level-badge {
+      background: var(--accent-soft-bg); color: var(--accent); font-size: 11px; font-weight: 700;
+      padding: 2px 8px; border-radius: 10px; text-transform: uppercase;
+    }
+
+    /* ── Episode list (review) ─────────────────────────────────────────── */
+    .episode-item {
+      border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;
+      margin-bottom: 10px; transition: border-color 0.15s; cursor: pointer;
+    }
+    .episode-item:hover { border-color: var(--accent-border-hover); background: var(--surface-hover-2); }
+    .episode-item:last-child { margin-bottom: 0; }
+    .episode-title { font-size: 14px; font-weight: 600; color: var(--text); margin-bottom: 4px; }
+    .episode-url { display: block; font-size: 11px; color: var(--text-muted-2); word-break: break-all; margin-bottom: 5px; }
+    .episode-meta { font-size: 11px; color: var(--text-faintest); display: flex; gap: 10px; align-items: center; }
+
+    .empty { color: var(--text-faintest); font-size: 13px; padding: 20px 0; line-height: 1.6; }
+    .empty small { display: block; margin-top: 6px; color: var(--text-faintest); }
+    .loading { color: var(--text-faint); font-size: 13px; padding: 12px 0; }
+
+    /* ── Word review list ──────────────────────────────────────────────── */
+    .back-btn {
+      background: none; border: none; color: var(--accent); font-size: 13px;
+      cursor: pointer; padding: 0; margin-bottom: 14px; display: inline-flex;
+      align-items: center; gap: 6px;
+    }
+    .back-btn:hover { color: var(--accent-hover); }
+
+    .review-summary {
+      font-size: 12px; color: var(--text-muted-2); margin-bottom: 16px;
+      display: flex; gap: 18px; flex-wrap: wrap;
+    }
+    .review-summary b { color: var(--accent); font-weight: 700; }
+
+    .word-row { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; overflow: hidden; }
+    .word-head {
+      display: flex; align-items: center; gap: 12px;
+      padding: 12px 16px; cursor: pointer; transition: background 0.15s;
+    }
+    .word-head:hover { background: var(--surface-hover-2); }
+    .word-jp { font-size: 18px; font-weight: 700; color: var(--text-heading); }
+    .word-toggle { color: var(--text-faint); font-size: 12px; margin-left: auto; }
+    .acc-badge {
+      font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px;
+      white-space: nowrap;
+    }
+    .acc-good { background: var(--acc-good-bg); color: var(--acc-good-text); }
+    .acc-mid  { background: var(--acc-mid-bg);  color: var(--acc-mid-text); }
+    .acc-bad  { background: var(--acc-bad-bg);  color: var(--acc-bad-text); }
+    .acc-none { background: var(--acc-none-bg); color: var(--acc-none-text); }
+
+    .word-detail {
+      display: none; padding: 0 16px 14px; border-top: 1px solid var(--border);
+      padding-top: 12px; margin-top: 0;
+    }
+    .word-row.open .word-detail { display: block; }
+    .wd-reading { font-size: 13px; color: var(--accent); margin-bottom: 6px; }
+    .wd-meaning { font-size: 14px; color: var(--text); margin-bottom: 8px; }
+    .wd-example { font-size: 13px; color: var(--text); font-style: italic; }
+    .wd-example-en { font-size: 12px; color: var(--text-faint); margin-top: 2px; }
+    .wd-why { font-size: 11px; color: var(--text-faint); margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px; }
+
+    /* ── Setup steps ───────────────────────────────────────────────────── */
+    .step { display: flex; gap: 14px; margin-bottom: 22px; }
+    .step:last-child { margin-bottom: 0; }
+    .step-num {
+      flex-shrink: 0; width: 26px; height: 26px; border-radius: 50%;
+      background: var(--accent-soft-bg); color: var(--accent); font-size: 13px; font-weight: 700;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .step-body { flex: 1; min-width: 0; }
+    .step-body h3 { font-size: 14px; font-weight: 600; color: var(--text-heading); margin-bottom: 6px; }
+    .step-body p { font-size: 13px; color: var(--text-muted); line-height: 1.55; margin-bottom: 8px; }
+    .step-body p:last-child { margin-bottom: 0; }
+    .cmd { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+    .cmd code {
+      flex: 1; background: var(--surface-2); border: 1.5px solid var(--border); border-radius: 6px;
+      padding: 10px 12px; font-family: monospace; font-size: 13px; color: var(--code-text);
+      overflow-x: auto; white-space: nowrap;
+    }
+    .hint { font-size: 12px; color: var(--text-faint); margin-top: 6px; }
+    .hint code { color: var(--accent); }
+    .pill-note {
+      display: inline-block; font-size: 11px; font-weight: 600; color: var(--accent);
+      background: var(--accent-soft-bg); border: 1px solid var(--accent-soft-border);
+      border-radius: 10px; padding: 2px 10px; margin-bottom: 12px;
+    }
+  </style>
+</head>
+<body>
+
+<button class="theme-toggle" id="theme-toggle" title="Toggle light / dark theme" aria-label="Toggle light / dark theme">🌙</button>
+
+<nav class="sidebar">
+  <div class="brand">
+    <div class="logo"><img src="../icons/icon-drill.png" alt="" /> DramaDrill</div>
+    <div class="tagline">Vocabulary from drama</div>
+  </div>
+  <button class="nav-btn active" data-panel="review"><span class="icon">📚</span> Review Lessons</button>
+  <button class="nav-btn" data-panel="settings"><span class="icon">⚙️</span> Settings</button>
+  <button class="nav-btn" data-panel="setup"><span class="icon">🛠️</span> Setup</button>
+</nav>
+
+<main class="main">
+
+  <!-- ── Review panel ──────────────────────────────────────────────────── -->
+  <section id="panel-review" class="panel active">
+    <h1>Review Lessons</h1>
+    <div class="page-sub">Browse the vocabulary from each episode and see how you're doing.</div>
+
+    <div id="review-master">
+      <div class="section-header">
+        <h2>Episodes</h2>
+        <select id="review-level" title="Level"></select>
+        <button class="btn" id="review-refresh" style="margin-left:auto">↻ Refresh</button>
+      </div>
+      <div id="episode-list">
+        <div class="empty">Loading episodes…</div>
+      </div>
+    </div>
+
+    <div id="review-detail" style="display:none"></div>
+  </section>
+
+  <!-- ── Settings panel ────────────────────────────────────────────────── -->
+  <section id="panel-settings" class="panel">
+    <h1>Settings</h1>
+    <div class="page-sub">Study preferences and API keys.</div>
+
+    <div class="card">
+      <h2>Study Setup</h2>
+
+      <div class="settings-row">
+        <div class="field">
+          <label>Language</label>
+          <div class="radio-group">
+            <label class="radio-opt">
+              <input type="radio" name="language" value="japanese" checked />
+              <span class="opt-label">Japanese</span>
+              <span class="opt-desc">JLPT</span>
+            </label>
+            <label class="radio-opt">
+              <input type="radio" name="language" value="korean" />
+              <span class="opt-label">Korean</span>
+              <span class="opt-desc">TOPIK</span>
+            </label>
+            <label class="radio-opt">
+              <input type="radio" name="language" value="chinese" />
+              <span class="opt-label">Chinese</span>
+              <span class="opt-desc">HSK</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="field">
+          <label id="level-label">Your level</label>
+          <div class="radio-group level-grid" id="level-grid"></div>
+        </div>
+
+        <div class="field">
+          <label>Quiz Mode</label>
+          <div class="radio-group">
+            <label class="radio-opt">
+              <input type="radio" name="quiz_mode" value="minimal" />
+              <span class="opt-label">Minimal, no interruptions</span>
+              <span class="opt-desc">Transparent corner overlay, no pause</span>
+            </label>
+            <label class="radio-opt">
+              <input type="radio" name="quiz_mode" value="classic" />
+              <span class="opt-label">Overlay, interrupt video</span>
+              <span class="opt-desc">Pauses video, full-screen overlay</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <button class="btn-primary" id="save-btn">Save Settings</button>
+      <div class="status-msg" id="save-status"></div>
+    </div>
+
+    <div class="card">
+      <h2>API Keys</h2>
+      <div class="page-sub" style="margin-bottom:18px">
+        Stored only in this browser (chrome.storage.local) and sent directly to the
+        provider — DramaDrill has no server of its own. Both are required: OpenAI
+        transcribes the audio (Whisper), then Anthropic generates the lesson (Claude).
+      </div>
+
+      <div class="field">
+        <label>OpenAI API key <span style="text-transform:none;color:var(--text-faint);font-weight:400">(audio transcription — Whisper)</span></label>
+        <div class="input-row">
+          <input type="password" id="openai-key" placeholder="sk-…" autocomplete="off" />
+          <button class="btn" id="verify-openai-btn">Verify</button>
+        </div>
+        <div class="status-msg" id="openai-status"></div>
+      </div>
+
+      <div class="field">
+        <label>Anthropic API key <span style="text-transform:none;color:var(--text-faint);font-weight:400">(lesson generation — Claude)</span></label>
+        <div class="input-row">
+          <input type="password" id="anthropic-key" placeholder="sk-ant-…" autocomplete="off" />
+          <button class="btn" id="verify-anthropic-btn">Verify</button>
+        </div>
+        <div class="status-msg" id="anthropic-status"></div>
+      </div>
+
+      <div class="field" style="margin-bottom:0">
+        <label>Audio pipeline (native helper)</label>
+        <div class="input-row">
+          <span class="status-msg status-info" id="native-status" style="flex:1;margin-top:0">Checking…</span>
+          <button class="btn" id="native-check-btn">Check</button>
+        </div>
+        <div class="page-sub" style="margin:8px 0 0">
+          Needed only for audio-only content. See the <a href="#" id="goto-setup" style="color:var(--accent)">Setup</a> tab to install it.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Setup panel ───────────────────────────────────────────────────── -->
+  <section id="panel-setup" class="panel">
+    <h1>Setup</h1>
+    <div class="page-sub">DramaDrill transcribes each episode's <b>audio</b> with Whisper (never on-screen subtitles — those are English translations) and turns it into a vocab quiz. Three steps to your first lesson:</div>
+
+    <div class="card">
+      <div class="step">
+        <div class="step-num">1</div>
+        <div class="step-body">
+          <h3>Add your API keys <span style="color:var(--text-muted);font-weight:400">— required</span></h3>
+          <p>DramaDrill needs two keys: an <b>OpenAI</b> key (Whisper transcribes the episode audio into your target language) and an <b>Anthropic</b> key (Claude turns the transcript into the vocab quiz). Open <a href="#" id="setup-goto-settings" style="color:var(--accent)">Settings</a>, paste both, and click <b>Verify</b> on each. Pick your level (JLPT/HSK/TOPIK) and quiz mode while you're there.</p>
+          <p class="hint">Get keys at <code>platform.openai.com</code> and <code>console.anthropic.com</code>. Stored only in this browser; sent directly to OpenAI / Anthropic.</p>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-num">2</div>
+        <div class="step-body">
+          <h3>Install the native helper <span style="color:var(--text-muted);font-weight:400">— required</span></h3>
+          <p>yt-dlp + ffmpeg + Whisper run outside the browser, so this must be installed once. Requires <b>Node.js 18+</b> on <b>Linux or macOS</b>.</p>
+
+          <p style="margin-top:10px">Your extension ID:</p>
+          <div class="cmd"><code id="ext-id">…</code><button class="btn" id="copy-ext-id">Copy</button></div>
+
+          <p style="margin-top:10px">From the repo's <code>native-host/</code> folder, run:</p>
+          <div class="cmd"><code id="install-cmd">…</code><button class="btn" id="copy-cmd">Copy</button></div>
+          <p class="hint">e.g. <code>cd dramadrill/native-host &amp;&amp; ./install.sh &lt;id&gt;</code>. The installer registers the helper and checks for ffmpeg + yt-dlp. Re-running is safe. After it finishes, reload the extension.</p>
+
+          <div class="field" style="margin:16px 0 0">
+            <label>Helper status</label>
+            <div class="input-row">
+              <span class="status-msg status-info" id="setup-native-status" style="flex:1;margin-top:0">Checking…</span>
+              <button class="btn" id="setup-check-btn">Check</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-num">3</div>
+        <div class="step-body">
+          <h3>Use the DramaDrill extension</h3>
+          <p>Open a video on a non-DRM site (e.g. YouTube), click the DramaDrill toolbar popup, then <b>Download audio + transcribe</b>. When it finishes, click <b>Generate lesson</b> for your level. Reload the page and the quiz runs over the video during playback.</p>
+          <p class="hint">Review your per-word accuracy any time on the <b>Review Lessons</b> tab.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<script src="options.js"></script>
+</body>
+</html>

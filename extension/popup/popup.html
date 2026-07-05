@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DramaDrill Analyzer</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    /* ── Theme tokens ──────────────────────────────────────────────────────
+       Light default (:root); dark via [data-theme="dark"] on <html>, set by
+       popup.js from the shared `dramadrill_theme` choice made on the options page. */
+    :root {
+      --bg: #faf9f7;
+      --surface: #ffffff;
+      --surface-2: #f4f2ee;
+      --border: #e6e2db;
+      --border-strong: #d8d3ca;
+      --text: #2a2a2e;
+      --text-muted: #6b6b78;
+      --text-muted-2: #77778a;
+      --text-faint: #9a9aa5;
+      --text-faintest: #b7b7c2;
+      --accent: #b45309;
+      --accent-btn: #d97706;
+      --accent-btn-hover: #b45309;
+      --accent-border-hover: #d97706;
+      --btn-bg: #f4f2ee;
+      --btn-text: #55555f;
+      --btn-border: #d8d3ca;
+      --btn-hover-bg: #ebe7e0;
+      --status-ok: #16a34a;
+      --status-error: #dc2626;
+      --status-busy: #b45309;
+      --sample-text: #15803d;
+      --pill-hit-bg: #dcfce7; --pill-hit-text: #15803d;
+    }
+    :root[data-theme="dark"] {
+      --bg: #0f0f14;
+      --surface: #1a1a2e;
+      --surface-2: #151520;
+      --border: #1e1e2e;
+      --border-strong: #2a2a40;
+      --text: #e0e0e0;
+      --text-muted: #888;
+      --text-muted-2: #7c7c9a;
+      --text-faint: #6a6a72;
+      --text-faintest: #444;
+      --accent: #fbbf24;
+      --accent-btn: #d97706;
+      --accent-btn-hover: #f59e0b;
+      --accent-border-hover: #b45309;
+      --btn-bg: #1e1e30;
+      --btn-text: #a0a0c0;
+      --btn-border: #2a2a40;
+      --btn-hover-bg: #252545;
+      --status-ok: #4ade80;
+      --status-error: #f87171;
+      --status-busy: #fbbf24;
+      --sample-text: #86efac;
+      --pill-hit-bg: #052e16; --pill-hit-text: #4ade80;
+    }
+
+    body {
+      width: 480px;
+      min-height: 200px;
+      max-height: 600px;
+      overflow-y: auto;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    header {
+      background: var(--surface);
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      border-bottom: 1px solid var(--border-strong);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+
+    header h1 { font-size: 14px; font-weight: 600; color: var(--accent); }
+    header .url { font-size: 10px; color: var(--text-faint); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    #refresh-btn {
+      background: var(--accent-btn);
+      color: #fff;
+      border: none;
+      border-radius: 4px;
+      padding: 4px 10px;
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    #refresh-btn:hover { background: var(--accent-btn-hover); }
+
+    /* ── Tabs ── */
+    #tab-nav {
+      display: flex;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border-strong);
+      position: sticky;
+      top: 41px;
+      z-index: 9;
+    }
+    .tab-btn {
+      flex: 1;
+      padding: 8px 12px;
+      background: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: var(--text-muted-2);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .tab-btn:hover:not(.active) { color: var(--text); }
+    .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .section { padding: 10px 14px; border-bottom: 1px solid var(--border); }
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted-2);
+      margin-bottom: 8px;
+    }
+
+    .hit {
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 6px;
+    }
+
+    .hit-header {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+
+    .badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 3px;
+      text-transform: uppercase;
+    }
+    .badge-vtt    { background: #064e3b; color: #6ee7b7; }
+    .badge-srt    { background: #1e3a5f; color: #93c5fd; }
+    .badge-xml    { background: #3b1f63; color: #d8b4fe; }
+    .badge-json   { background: #3b2800; color: #fcd34d; }
+    .badge-hls    { background: #1a3a2e; color: #4ade80; }
+    .badge-ttml   { background: #3b1f1f; color: #fca5a5; }
+    .badge-track  { background: #1a2e3b; color: #7dd3fc; }
+    .badge-dom    { background: #2e2a1a; color: #fde68a; }
+    .badge-unknown { background: #2a2a2a; color: #9ca3af; }
+    .badge-video  { background: #1e1b4b; color: #a5b4fc; }
+
+    .method-label { font-size: 11px; color: var(--text-muted); }
+    .hit-url { font-size: 10px; color: var(--accent); word-break: break-all; margin-bottom: 4px; }
+
+    .sample {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px;
+      font-family: monospace;
+      font-size: 10px;
+      color: var(--sample-text);
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 100px;
+      overflow: auto;
+    }
+
+    .copy-btn {
+      background: none;
+      border: 1px solid var(--btn-border);
+      color: var(--text-muted);
+      border-radius: 3px;
+      padding: 2px 7px;
+      font-size: 10px;
+      cursor: pointer;
+      margin-top: 4px;
+    }
+    .copy-btn:hover { border-color: var(--accent-border-hover); color: var(--text); }
+    .copy-btn.copied { color: var(--status-ok); border-color: var(--status-ok); }
+
+    .empty { color: var(--text-faintest); font-size: 12px; padding: 6px 0; }
+
+    .summary-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 4px;
+    }
+
+    .summary-pill {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+    }
+    .pill-hit  { background: var(--pill-hit-bg); border-color: var(--status-ok); color: var(--pill-hit-text); }
+    .pill-miss { background: var(--surface-2); border-color: var(--border-strong); color: var(--text-faint); }
+
+    #status { font-size: 11px; color: var(--text-faint); padding: 4px 14px 8px; }
+
+    /* ── Pipeline ── */
+    .pipeline-row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+    .pipeline-label { font-size:11px; color:var(--text-muted-2); min-width:80px; }
+    .pipeline-val { font-size:10px; color:var(--accent); word-break:break-all; flex:1; }
+    .pipeline-step {
+      display:flex; align-items:center; gap:8px;
+      padding:8px 10px; background:var(--surface-2); border:1px solid var(--border-strong);
+      border-radius:6px; margin-bottom:6px;
+    }
+    .step-num { font-size:10px; font-weight:700; color:var(--text-faint); min-width:16px; }
+    .step-label { font-size:12px; color:var(--text); flex:1; }
+    .step-status { font-size:10px; }
+    .step-status.ok { color:var(--status-ok); }
+    .step-status.err { color:var(--status-error); }
+    .step-status.busy { color:var(--status-busy); }
+    .action-btn {
+      background:var(--btn-bg); color:var(--btn-text); border:1px solid var(--btn-border);
+      border-radius:5px; padding:5px 10px; font-size:11px; cursor:pointer;
+      white-space:nowrap;
+    }
+    .action-btn:hover { background:var(--btn-hover-bg); color:var(--text); }
+    .action-btn:disabled { opacity:0.4; cursor:default; }
+    .action-btn.primary { background:var(--accent-btn); color:#fff; border:none; }
+    .action-btn.primary:hover { background:var(--accent-btn-hover); }
+    .pipeline-note { font-size:11px; color:var(--text-faint); margin-top:6px; }
+    .pipeline-note a { color:var(--accent); cursor:pointer; text-decoration:underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>DramaDrill Analyzer</h1>
+    <span class="url" id="page-url">—</span>
+    <button id="refresh-btn">Refresh</button>
+  </header>
+
+  <div id="tab-nav">
+    <button class="tab-btn active" data-tab="pipeline">Lesson Pipeline</button>
+    <button class="tab-btn" data-tab="detected">Detected URLs</button>
+  </div>
+
+  <div id="status">Loading...</div>
+
+  <div id="tab-pipeline" class="tab-panel active">
+    <div class="section" id="pipeline-section">
+      <div id="pipeline-ui"><div class="empty">Loading…</div></div>
+    </div>
+  </div>
+
+  <div id="tab-detected" class="tab-panel">
+    <div class="section" id="summary-section" style="display:none">
+      <div class="section-title">Detection Summary</div>
+      <div class="summary-row" id="summary-pills"></div>
+    </div>
+
+    <div class="section" id="video-section" style="display:none">
+      <div class="section-title">Video Streams (for yt-dlp / Whisper)</div>
+      <div id="video-hits"></div>
+    </div>
+
+    <div class="section" id="network-section" style="display:none">
+      <div class="section-title">Network Intercepts (fetch / XHR)</div>
+      <div id="network-hits"></div>
+    </div>
+
+    <div class="section" id="track-section" style="display:none">
+      <div class="section-title">&lt;track&gt; / TextTrack API</div>
+      <div id="track-hits"></div>
+    </div>
+
+    <div class="section" id="dom-section" style="display:none">
+      <div class="section-title">DOM Subtitle Elements (MutationObserver)</div>
+      <div id="dom-hits"></div>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
