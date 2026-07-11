@@ -66,13 +66,15 @@ export async function updateEpisode(url, patch) {
 }
 
 // Store the target-language transcript cues (+ optional raw English SRT) and mark
-// the episode ready. `cues` is an array of {start, end, text}.
-export async function setTranscript(url, cues, englishSrtRaw = '') {
+// the episode ready. `cues` is an array of {start, end, text}. `extra` merges in
+// additional columns set at the same time (e.g. the detected audio_lang).
+export async function setTranscript(url, cues, englishSrtRaw = '', extra = {}) {
   return updateEpisode(url, {
     status: 'ready',
     transcript: JSON.stringify(cues),
     english_srt: englishSrtRaw || '',
     error_message: null,
+    ...extra,
   });
 }
 
@@ -117,6 +119,16 @@ export async function upsertLessonPlan(episodeId, level, plan) {
     episode_id: episodeId, level, plan_json, created_at: now(),
   });
   return db.lesson_plans.get(id);
+}
+
+// Every lesson plan stored for one episode (any level), with its item count.
+export async function listLessonsForEpisode(episodeId) {
+  const rows = await db.lesson_plans.where('episode_id').equals(Number(episodeId)).toArray();
+  return rows.map((r) => {
+    let items = 0;
+    try { items = JSON.parse(r.plan_json).length; } catch (_) {}
+    return { level: r.level, items, created_at: r.created_at };
+  });
 }
 
 // All ready episodes that have a lesson plan at the given level, newest first.

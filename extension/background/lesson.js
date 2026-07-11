@@ -1,18 +1,20 @@
 /**
- * lesson.js — Claude-powered vocabulary lesson plan generation, running inside
- * the extension's service worker. Language-agnostic: the per-language specifics
- * (tutor prompt, reading concept, proficiency framework/levels) come from
- * languages.js. Ported from the old server lesson.js; the Anthropic SDK
- * is replaced by a raw fetch to the Messages API.
+ * lesson.js — vocabulary lesson plan generation, running inside the extension's
+ * service worker. Language-agnostic: the per-language specifics (tutor prompt,
+ * reading concept, proficiency framework/levels) come from languages.js.
  *
- * The API key lives in chrome.storage.local (`dramadrill_anthropic_key`). MV3
- * service-worker fetches to api.anthropic.com are allowed by host_permissions,
- * and the `anthropic-dangerous-direct-browser-access` header is required for any
- * browser-context call.
+ * Two providers, chosen by which key is present: **Claude** (Anthropic) when an
+ * Anthropic key is set, otherwise **OpenAI** (the same key you already need for
+ * Whisper). So an Anthropic key is optional. Keys live in chrome.storage.local
+ * (`dramadrill_anthropic_key` / `dramadrill_openai_key`); MV3 service-worker
+ * fetches to both APIs are allowed by host_permissions (`<all_urls>`), and the
+ * `anthropic-dangerous-direct-browser-access` header is required for the
+ * browser-context Anthropic call.
  */
 import { LANGUAGES, levelPrompt } from './languages.js';
 
-const MODEL = 'claude-sonnet-4-6';
+const ANTHROPIC_MODEL = 'claude-sonnet-4-6';
+const OPENAI_MODEL = 'gpt-5.6-luna';
 
 function buildBilingualTranscript(targetCues, englishCues) {
   return targetCues.map((jCue) => {
@@ -66,29 +68,24 @@ Rules:
 Spread your selections across the whole episode rather than front-loading the opening minutes. Use the [mm:ss] timestamps to keep coverage reasonably even from start to finish.`;
 }
 
-// Generate a lesson plan by calling the Anthropic Messages API directly.
-// `targetCues` are the Whisper cues in the learning language; `englishCues` are
-// optional translation context. `language` is a LANGUAGES key (default japanese).
-export async function generateLessonPlan(targetCues, englishCues, level, apiKey, language = 'japanese') {
-  const lang = LANGUAGES[language] || LANGUAGES.japanese;
-  const levelDesc = levelPrompt(language, level);
-  if (!levelDesc) throw new Error(`Unknown ${lang.framework} level: ${level}`);
-  if (!apiKey) throw new Error('No Anthropic API key set — add one in the extension Settings.');
+// Strip any ```json fences and parse the model's reply into a plan array.
+function parsePlan(raw) {
+  const json = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '');
+  try {
+    return JSON.parse(json);
+  } catch (e) {
+    throw new Error('Model returned non-JSON: ' + raw.slice(0, 200));
+  }
+}
 
-  const bilingualTranscript = buildBilingualTranscript(targetCues, englishCues);
-  const lastCueEnd = Math.max(
-    0,
-    ...targetCues.map((c) => c.end || 0),
-    ...englishCues.map((c) => c.end || 0),
-  );
-  const durationMin = Math.max(1, Math.round(lastCueEnd / 60));
-
-  console.log(`[lesson] generating ${lang.name} ${level} plan — transcript ${bilingualTranscript.length} chars, runtime ~${durationMin} min`);
-
+// Claude (Anthropic Messages API). Returns the raw reply text. Uses prompt
+// caching on the system prompt + transcript.
+async function callAnthropic(systemPrompt, transcript, userPrompt, apiKey, signal) {
   let res;
   try {
     res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
+      signal,
       headers: {
         'content-type': 'application/json',
         'x-api-key': apiKey,
@@ -96,21 +93,17 @@ export async function generateLessonPlan(targetCues, englishCues, level, apiKey,
         'anthropic-dangerous-direct-browser-access': 'true',
       },
       body: JSON.stringify({
-        model: MODEL,
+        model: ANTHROPIC_MODEL,
         max_tokens: 8192,
         system: [
-          { type: 'text', text: buildSystemPrompt(lang), cache_control: { type: 'ephemeral' } },
-          { type: 'text', text: `BILINGUAL TRANSCRIPT:\n\n${bilingualTranscript}`, cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: `BILINGUAL TRANSCRIPT:\n\n${transcript}`, cache_control: { type: 'ephemeral' } },
         ],
-        messages: [
-          {
-            role: 'user',
-            content: `Select vocabulary for a ${levelDesc} learner. This episode runs about ${durationMin} minutes — spread your selections across the full runtime, not just the opening. Return only a JSON array, no markdown.`,
-          },
-        ],
+        messages: [{ role: 'user', content: userPrompt }],
       }),
     });
   } catch (e) {
+    if (e.name === 'AbortError') throw new Error('cancelled');
     throw new Error(`Could not reach Anthropic API: ${e.message}`);
   }
 
@@ -122,15 +115,82 @@ export async function generateLessonPlan(targetCues, englishCues, level, apiKey,
 
   const data = await res.json();
   if (data.stop_reason === 'refusal') throw new Error('Claude declined to generate this lesson.');
-
-  const raw = (data.content?.[0]?.text || '').trim();
   const usage = data.usage || {};
-  console.log(`[lesson] tokens — input: ${usage.input_tokens} (cache_read: ${usage.cache_read_input_tokens ?? 0}), output: ${usage.output_tokens}`);
+  console.log(`[lesson] claude tokens — input: ${usage.input_tokens} (cache_read: ${usage.cache_read_input_tokens ?? 0}), output: ${usage.output_tokens}`);
+  return (data.content?.[0]?.text || '').trim();
+}
 
-  const json = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '');
+// OpenAI (Chat Completions). Returns the raw reply text. Used as the fallback
+// when no Anthropic key is set — reuses the Whisper key.
+async function callOpenAI(systemPrompt, transcript, userPrompt, apiKey, signal) {
+  let res;
   try {
-    return JSON.parse(json);
+    res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      signal,
+      headers: {
+        'content-type': 'application/json',
+        'authorization': `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: OPENAI_MODEL,
+        // gpt-5.6-luna is a reasoning model: cap is `max_completion_tokens` (not
+        // `max_tokens`), and it counts reasoning + output tokens, so leave ample
+        // headroom above the ~15-25 item JSON array. `temperature` is fixed on
+        // reasoning models, so we don't send it.
+        max_completion_tokens: 16384,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: `BILINGUAL TRANSCRIPT:\n\n${transcript}\n\n${userPrompt}` },
+        ],
+      }),
+    });
   } catch (e) {
-    throw new Error('Claude returned non-JSON: ' + raw.slice(0, 200));
+    if (e.name === 'AbortError') throw new Error('cancelled');
+    throw new Error(`Could not reach OpenAI API: ${e.message}`);
   }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    if (res.status === 401) throw new Error('OpenAI API rejected the key (401) — check your API key in Settings.');
+    throw new Error(`OpenAI API error ${res.status}: ${errText.slice(0, 200)}`);
+  }
+
+  const data = await res.json();
+  const usage = data.usage || {};
+  console.log(`[lesson] openai tokens — input: ${usage.prompt_tokens}, output: ${usage.completion_tokens}`);
+  return (data.choices?.[0]?.message?.content || '').trim();
+}
+
+// Generate a lesson plan. Prefers Claude when an Anthropic key is present;
+// otherwise falls back to OpenAI (the key you already need for Whisper), so an
+// Anthropic key is optional. `targetCues` are the Whisper cues in the learning
+// language; `englishCues` are optional translation context. `keys` =
+// { anthropic, openai }. `language` is a LANGUAGES key (default japanese).
+export async function generateLessonPlan(targetCues, englishCues, level, keys, language = 'japanese', signal = undefined) {
+  const lang = LANGUAGES[language] || LANGUAGES.japanese;
+  const levelDesc = levelPrompt(language, level);
+  if (!levelDesc) throw new Error(`Unknown ${lang.framework} level: ${level}`);
+
+  const anthropicKey = keys?.anthropic;
+  const openaiKey = keys?.openai;
+  if (!anthropicKey && !openaiKey) throw new Error('No API key set — add an Anthropic or OpenAI key in the extension Settings.');
+
+  const transcript = buildBilingualTranscript(targetCues, englishCues);
+  const lastCueEnd = Math.max(
+    0,
+    ...targetCues.map((c) => c.end || 0),
+    ...englishCues.map((c) => c.end || 0),
+  );
+  const durationMin = Math.max(1, Math.round(lastCueEnd / 60));
+  const systemPrompt = buildSystemPrompt(lang);
+  const userPrompt = `Select vocabulary for a ${levelDesc} learner. This episode runs about ${durationMin} minutes — spread your selections across the full runtime, not just the opening. Return only a JSON array, no markdown.`;
+
+  const provider = anthropicKey ? 'claude' : 'openai';
+  console.log(`[lesson] generating ${lang.name} ${level} plan via ${provider} — transcript ${transcript.length} chars, runtime ~${durationMin} min`);
+
+  const raw = anthropicKey
+    ? await callAnthropic(systemPrompt, transcript, userPrompt, anthropicKey, signal)
+    : await callOpenAI(systemPrompt, transcript, userPrompt, openaiKey, signal);
+  return parsePlan(raw);
 }

@@ -6,6 +6,10 @@ native-host/host.sh
 **/tmp/
 *.log
 
+# Downloaded episode audio + generated lesson JSON (kept locally, never committed)
+audio/
+lessons/
+
 # Secrets / local env (keys live in chrome.storage.local, never in-repo — but just in case)
 .env
 .env.*

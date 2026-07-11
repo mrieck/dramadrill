@@ -8,7 +8,11 @@ quiz during playback.
 per-language config (tutor prompt, "reading" = furigana/pinyin/romanization,
 proficiency framework + levels) lives in `background/languages.js`, which is the
 single source of truth; classic-script UIs read it via the `GET_LANGUAGES` message.
-Whisper is told the language via the episode's `audio_lang` ISO code.
+The user never picks a language — all three are assumed active. Each episode's
+language is **auto-detected by Whisper** during transcription and stored as the
+episode's `audio_lang` ISO code; if the audio isn't one of the three, the run
+fails with an error and no lesson is generated. The options page only sets a
+level per language (plus an optional "generate lessons at every level" mode).
 
 **Lessons are only ever built from Whisper-transcribed audio.** On-screen subtitles
 are English translations, not the target language, so the extension never uses them
@@ -19,10 +23,14 @@ as a lesson source. (An English subtitle track, when present, is used only as
 in the old server now lives here:
 
 - **Storage** → a Dexie / IndexedDB database owned by the service worker.
-- **Lesson generation** → Claude, called directly from the service worker.
+- **Lesson generation** → Claude when an Anthropic key is set, otherwise OpenAI
+  (the Whisper key doubles as the lesson key), called directly from the service
+  worker. So the Anthropic key is **optional**.
 - **Audio transcription** → a small **native messaging helper** (`../native-host/`)
   that runs yt-dlp / ffmpeg / Whisper, which a browser can't. Required — it's the
-  only path to a lesson. Everything else is in-browser.
+  only path to a lesson. The helper also keeps the downloaded audio in `../audio/`
+  and mirrors each generated lesson to `../lessons/` (files a browser can't write;
+  both git-ignored). Everything else is in-browser.
 
 API keys are entered in the options page and kept in `chrome.storage.local`; they
 are sent directly to Anthropic / OpenAI. This is intentional for an open-source,
@@ -82,8 +90,10 @@ Two-script content injection pattern required by MV3:
 - `background/service-worker.js` — **ES module** service worker. The "backend":
   owns the database and routes every message (see below). Imports the modules under
   `background/`.
-- `popup/popup.html` + `popup.js` — detected sources + a 2-step pipeline
-  (get transcript → generate lesson).
+- `popup/popup.html` + `popup.js` — detected sources + a one-button pipeline
+  ("Extract Audio and Create Lesson" → `PIPELINE_RUN_ALL`) showing 3 progress
+  steps (Extracting Audio / Transcribing Audio / Creating Quiz/Lesson), with
+  Abort while running and lesson metadata + Delete once done.
 - `options/options.html` + `options.js` — Settings (level, quiz mode, API keys,
   native-helper status) and a Review Lessons browser.
 
@@ -92,7 +102,7 @@ Two-script content injection pattern required by MV3:
 | File | Purpose |
 |------|---------|
 | `db.js` | Dexie schema + data-access API (episodes / lesson_plans / quiz_attempts). |
-| `lesson.js` | Claude lesson generation via `fetch` to `api.anthropic.com` (model `claude-sonnet-4-6`, prompt caching). Key from `chrome.storage.local`. |
+| `lesson.js` | Lesson generation via `fetch`: Claude (`api.anthropic.com`, `claude-sonnet-4-6`, prompt caching) when an Anthropic key is set, else OpenAI (`api.openai.com`, `gpt-5.6-luna`). Keys from `chrome.storage.local`. |
 | `lesson-cues.js` | Anchors each vocab item to its real subtitle cue by matching example text (adds `cue_start`/`cue_end`). Pure JS. |
 | `vtt.js` | `parseSrt` / `parseVtt` / `parseSubtitles` — subtitle text → `[{start,end,text}]`. |
 | `native.js` | `connectNative` port manager for the audio helper (`probeTools`, `transcribe`). |
@@ -122,9 +132,12 @@ All resolve to `{ ok, data?, error? }`. Content/popup/options use a `sw(type, pa
 | `DB_GET_LESSON` | `GET /episode/:id/lesson/:level` | Cached lesson plan |
 | `DB_LIST_EPISODES` | `GET /episodes?level=` | Episodes with a plan at a level |
 | `DB_GET_STATS` | `GET /episode/:id/stats` | Per-word accuracy |
+| `DB_EPISODE_LESSONS` | — | Every lesson stored for an episode (any level) with item counts |
 | `DB_RECORD_ATTEMPT` | `POST /episode/attempt` | Record one quiz answer |
 | `DB_RESET_EPISODE` / `DB_DELETE_EPISODE` | reset / delete | Review management |
-| `PIPELINE_TRANSCRIBE_AUDIO` | `POST /episode/transcribe` | Drive the native helper (audio → Whisper); streams `PIPELINE_PROGRESS` broadcasts |
+| `PIPELINE_RUN_ALL` | transcribe + lessons | Whole pipeline: native helper (audio → Whisper, language auto-detect) then Claude lesson(s) at the configured level for the detected language — or every level with `dramadrill_all_levels`; streams `PIPELINE_PROGRESS` broadcasts (`download → transcribe → subtitles → lesson → done \| error \| cancelled`); skips to the lessons if the transcript exists; fails if the audio isn't ja/ko/zh |
+| `PIPELINE_ABORT` | — | Cancel the live run for a URL (kills the helper's tools / aborts the Claude fetch) |
+| `PIPELINE_IS_ACTIVE` | — | Is a run live right now (+ its last progress, for popup re-attach) |
 | `LESSON_GENERATE` | `POST /episode/lesson` | Claude lesson + cue anchoring + cache |
 | `NATIVE_PROBE` | — | Is the helper installed / which tools present |
 | `FETCH_URL`, `OPEN_OPTIONS` | (kept) | Remote fetch / open options |
@@ -133,17 +146,31 @@ All resolve to `{ ok, data?, error? }`. Content/popup/options use a `sw(type, pa
 
 ## How a lesson is made
 
-1. **Transcribe the audio (native helper).** The popup detects the video stream
-   (`selectVideoStream`) and an optional English subtitle URL (`selectEnglishSource`,
-   context only) and sends `PIPELINE_TRANSCRIBE_AUDIO`. The service worker opens a
-   `connectNative` port to `com.dramadrill.tutor`, which runs yt-dlp → ffmpeg → Whisper
-   and streams progress back (only cue JSON crosses the pipe — never the audio). The
-   service worker owns the port so the job survives the popup closing; a keepalive
-   alarm + the helper's ~8s heartbeats keep the MV3 worker alive. Japanese cues +
-   status `ready` are stored in the DB.
-2. **Generate the lesson.** `LESSON_GENERATE` builds the bilingual transcript
-   (Whisper Japanese + any English context), sends it to Claude, anchors items to
-   cues, and caches the plan.
+The popup's single button sends `PIPELINE_RUN_ALL` with the detected video stream
+(`selectVideoStream`) and an optional English subtitle URL (`selectEnglishSource`,
+context only). The service worker then runs both phases (so the whole job
+survives the popup closing):
+
+1. **Transcribe the audio (native helper), auto-detecting the language.** The
+   service worker opens a `connectNative` port to `com.dramadrill.tutor`, which runs
+   yt-dlp → ffmpeg → Whisper with no language hint and streams progress back (only
+   cue JSON crosses the pipe — never the audio). Whisper's detected language name
+   (first chunk locks the hint for later chunks) comes back as `detectedLang`; if it
+   isn't Japanese/Korean/Chinese the run fails (`error`, nothing stored, Claude never
+   called). The service worker owns the port; a keepalive alarm + the helper's ~8s
+   heartbeats keep the MV3 worker alive. Cues + `audio_lang` + status `ready` are
+   stored in the DB. Skipped when the episode already has a transcript.
+2. **Generate the lesson(s).** For the detected language, `levelsToGenerate` picks
+   the user's configured level — or every level of that framework when
+   `dramadrill_all_levels` is set (one Claude call per level, sequential; cached
+   levels are skipped). Each call goes through the shared `generateAndCacheLesson`
+   (also behind `LESSON_GENERATE`): bilingual transcript (Whisper cues + any English
+   context) → Claude → cue anchoring → cached plan.
+
+`PIPELINE_ABORT` cancels a live run: disconnecting the native port makes the helper
+SIGTERM its child tools; an `AbortController` covers the Claude fetch. An aborted
+episode rolls back to status `new` (a step-2 failure sets `error`; a step-3 failure
+keeps the transcript at `ready`).
 
 There is deliberately **no** path that builds a lesson from on-screen subtitles.
 
@@ -164,17 +191,18 @@ and `classic` (pauses, full-screen). Overlay styling is inline JS (no CSS files)
 
 | Key | Values | Purpose |
 |-----|--------|---------|
-| `dramadrill_language` | `'japanese'` \| `'korean'` \| `'chinese'` | Active language (default for transcribing) |
 | `dramadrill_levels` | `{ japanese:'n3', korean:'topik3', chinese:'hsk3' }` | Per-language level (JLPT/TOPIK/HSK). Migrated from the old single `dramadrill_level`. |
+| `dramadrill_all_levels` | boolean | Generate lessons at **every** level of the detected language (one Claude call per level) |
 | `dramadrill_quiz_mode` | `'minimal'` \| `'classic'` | Quiz overlay style |
 | `dramadrill_anthropic_key` | string | Anthropic API key (lessons) |
 | `dramadrill_openai_key` | string | OpenAI API key (audio transcription) |
 | `dramadrill_theme` | `'light'` \| `'dark'` | UI theme for options + popup (default `light`; toggled top-right of the options page) |
 
-The `transcript` column holds the Whisper cues in whatever the episode's language
-is. The level to use for a page is chosen by the episode's own `audio_lang` (so a
-Korean show uses your TOPIK level even if Japanese is the active language), falling
-back to the active language + its default level.
+The `transcript` column holds the Whisper cues in whatever the episode's detected
+language is. The level to use for a page is chosen by the episode's own
+`audio_lang` (a Korean show uses your TOPIK level, a Japanese one your JLPT level).
+The old `dramadrill_language` "active language" key is gone — the options page
+removes it on save.
 
 ## Target sites
 

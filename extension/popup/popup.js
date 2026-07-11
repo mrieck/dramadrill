@@ -411,17 +411,8 @@ async function loadData() {
 
 // ── Pipeline UI ───────────────────────────────────────────────────────────
 
-const LEVEL_DEFAULTS = { japanese: 'n3', korean: 'topik3', chinese: 'hsk3' };
-
-async function getPrefs() {
-  const stored = await chrome.storage.local.get(['dramadrill_levels', 'dramadrill_level', 'dramadrill_language']);
-  const language = stored.dramadrill_language || 'japanese';
-  const levels = stored.dramadrill_levels || (stored.dramadrill_level ? { japanese: stored.dramadrill_level } : {});
-  return {
-    language,
-    level: levels[language] || LEVEL_DEFAULTS[language] || 'n3',
-  };
-}
+// Display names for an episode's detected audio_lang ISO code.
+const ISO_NAMES = { ja: 'Japanese', ko: 'Korean', zh: 'Mandarin Chinese' };
 
 // Send a message to the service worker (owns the DB, Claude, native helper) and
 // resolve to its data payload. Rejects on transport or handler errors.
@@ -503,36 +494,59 @@ function selectEnglishSubtitle(networkHits) {
   return pick ? pick.url : null;
 }
 
-async function renderPipeline(state) {
-  const videoStreams = state.videoStreams || [];
-  const hlsStream = selectVideoStream(videoStreams, state.url);
-  const enSource = selectEnglishSource(state);
+// The three user-facing steps of the single-button pipeline.
+const STEP_DEFS = ['Extracting Audio', 'Transcribing Audio', 'Creating Quiz/Lesson'];
 
+// Progress stages (native helper + SW) → step index. 'subtitles' is a quick
+// tail-end fetch of the English context, shown under the transcribe step.
+const STAGE_TO_STEP = { download: 0, transcribe: 1, subtitles: 1, lesson: 2 };
+
+// Dispatch to one of three views: a run live in the SW right now (processing),
+// finished lessons for this episode (done + metadata + delete), or the big run
+// button (idle / retry). `opts.lastError` carries an error from a run that just
+// failed, since a step-3 failure leaves nothing in the DB to show.
+async function renderPipeline(state, opts = {}) {
   const ui = $('pipeline-ui');
   ui.innerHTML = '<div class="pipeline-label" style="padding:4px 0">Checking…</div>';
 
-  const { level, language } = await getPrefs();
-
   // Current DB state for this episode (no server — the SW owns the DB).
   let episode = null;
-  let hasLesson = false;
+  let lessons = [];
   try {
     episode = await sw('DB_GET_EPISODE', { url: state.url });
     if (episode && episode.status === 'ready') {
-      const lessonData = await sw('DB_GET_LESSON', { episodeId: episode.id, level });
-      hasLesson = !!lessonData;
+      lessons = await sw('DB_EPISODE_LESSONS', { episodeId: episode.id });
     }
   } catch (_) {}
 
-  const alreadyReady = episode && episode.status === 'ready';
+  // A run may still be live in the SW from before the popup (re)opened — the SW
+  // owns the native port, so jobs survive the popup closing.
+  let live = { active: false, progress: null };
+  try { live = await sw('PIPELINE_IS_ACTIVE', { url: state.url }); } catch (_) {}
 
-  // Nothing to transcribe and nothing done yet.
-  if (!hlsStream && !alreadyReady) {
+  const { dramadrill_all_levels } = await chrome.storage.local.get('dramadrill_all_levels');
+
+  ui.innerHTML = '';
+
+  if (live.active) {
+    renderProcessing(state, ui, live.progress);
+  } else if (lessons.length > 0) {
+    renderDone(state, ui, episode, lessons);
+  } else {
+    renderIdle(state, ui, { episode, allLevels: !!dramadrill_all_levels, lastError: opts.lastError });
+  }
+}
+
+// Idle / retry view: detected sources + the one big button.
+function renderIdle(state, ui, { episode, allLevels, lastError }) {
+  const hlsStream = selectVideoStream(state.videoStreams || [], state.url);
+  const enSource = selectEnglishSource(state);
+  const transcriptReady = episode && episode.status === 'ready';
+
+  if (!hlsStream && !transcriptReady) {
     ui.innerHTML = '<div class="empty">No video stream detected — play the video, then Refresh.</div>';
     return;
   }
-
-  ui.innerHTML = '';
 
   // Detected sources summary
   const infoDiv = document.createElement('div');
@@ -540,167 +554,192 @@ async function renderPipeline(state) {
   const infoRow = (label, val) => {
     const row = document.createElement('div');
     row.className = 'pipeline-row';
-    row.innerHTML = `<span class="pipeline-label">${label}</span><span class="pipeline-val">${val}</span>`;
+    row.innerHTML = `<span class="pipeline-label">${label}</span><span class="pipeline-val"></span>`;
+    row.querySelector('.pipeline-val').textContent = val;
     infoDiv.appendChild(row);
   };
-  if (hlsStream) infoRow('Video stream', hlsStream.url.slice(0, 70) + '…');
+  if (hlsStream) infoRow('Video stream', hlsStream.url);
   if (enSource) infoRow('English subs (context)', enSource.label);
   ui.appendChild(infoDiv);
 
-  // ── Step 1: transcribe the audio with Whisper (native helper) ───────────────
-  const step1 = makeStep('1', 'Download audio + transcribe (Whisper)', async (setStatus) => {
-    if (!hlsStream) throw new Error('No video stream detected — play the video, then Refresh');
-    return runAudioPipeline(state, hlsStream, enSource, language, setStatus);
+  // Anything worth knowing from a previous run.
+  const note = (msg, cls = '') => {
+    const el = document.createElement('div');
+    el.className = 'pipeline-note' + (cls ? ' ' + cls : '');
+    el.textContent = msg;
+    el.style.marginBottom = '6px';
+    ui.appendChild(el);
+  };
+  if (lastError) note(`✗ ${lastError}`, 'err');
+  else if (episode && episode.status === 'error') note(`✗ Previous attempt failed: ${episode.error_message || 'unknown error'}`, 'err');
+  else if (episode && episode.status === 'transcribing') note('✗ Previous run was interrupted — run again.', 'err');
+  if (transcriptReady) {
+    const langName = ISO_NAMES[episode.audio_lang];
+    note(`Transcript already saved${langName ? ` (${langName})` : ''} — will skip straight to step 3.`);
+  }
+
+  const btn = document.createElement('button');
+  btn.className = 'run-btn';
+  btn.textContent = 'Extract Audio and Create Lesson';
+  btn.addEventListener('click', () => startRun(state, ui, { hlsStream, enSource }));
+  ui.appendChild(btn);
+
+  note(allLevels
+    ? 'Language is auto-detected (Japanese / Korean / Chinese). Lessons will be generated at every level — one Claude API call each.'
+    : 'Language is auto-detected (Japanese / Korean / Chinese); the lesson uses your level for it from Settings.');
+}
+
+// Kick off the full pipeline in the SW and switch to the processing view.
+async function startRun(state, ui, { hlsStream, enSource }) {
+  renderProcessing(state, ui, null);
+  try {
+    await sw('PIPELINE_RUN_ALL', {
+      url: state.url,
+      hlsUrl: hlsStream ? hlsStream.url : undefined,
+      english: enSource ? enSource.english : undefined,
+      title: state.title || undefined,
+    });
+    renderPipeline(state);
+  } catch (e) {
+    if (e.message === 'Aborted') renderPipeline(state);
+    else renderPipeline(state, { lastError: e.message });
+  }
+}
+
+// Processing view: the three numbered steps mirroring the SW's progress
+// broadcasts, plus an Abort button. `seedProgress` is the job's last broadcast
+// (from PIPELINE_IS_ACTIVE) when re-attaching to a run already in flight.
+let activeProgressListener = null;
+function renderProcessing(state, ui, seedProgress) {
+  ui.innerHTML = '';
+  // Only one live listener — a re-render (e.g. Refresh) replaces the old one.
+  if (activeProgressListener) {
+    chrome.runtime.onMessage.removeListener(activeProgressListener);
+    activeProgressListener = null;
+  }
+
+  const steps = STEP_DEFS.map((label, i) => {
+    const el = document.createElement('div');
+    el.className = 'pipeline-step';
+    el.innerHTML = `<span class="step-num">${i + 1}</span><span class="step-label"></span><span class="step-status"></span>`;
+    el.querySelector('.step-label').textContent = label;
+    ui.appendChild(el);
+    const statusEl = el.querySelector('.step-status');
+    return {
+      set(status, detail) {
+        el.classList.toggle('step-pending', status === 'pending');
+        statusEl.className = 'step-status' + (status === 'pending' ? '' : ' ' + status);
+        statusEl.textContent =
+          status === 'ok' ? '✓' :
+          status === 'busy' ? (detail || 'Working…') : '';
+      },
+    };
   });
 
-  // `transcribing` in the DB may be a live job (SW owns the native port, so it
-  // survives the popup closing) or a stale flag left behind if the MV3 worker
-  // was killed mid-job. Ask the SW which it is.
-  let liveJob = false;
-  if (episode && episode.status === 'transcribing') {
-    try { liveJob = (await sw('PIPELINE_IS_ACTIVE', { url: state.url })).active; } catch (_) {}
-  }
-
-  if (alreadyReady) step1.markDone('Transcript ready ✓');
-  else if (liveJob) {
-    // Reflect the running job instead of offering to start a second one, and
-    // re-attach to its progress broadcasts.
-    step1.markBusy('Transcribing… (in progress)');
-    reattachToJob(state, step1);
-  }
-  else if (episode && episode.status === 'error') step1.markErr(episode.error_message || 'Previous attempt failed — retry');
-  else if (episode && episode.status === 'transcribing') step1.markErr('Interrupted — click Retry');
-  ui.appendChild(step1.el);
-
-  // ── Step 2: generate the lesson via Claude ──────────────────────────────────
-  const step2 = makeStep('2', 'Generate vocabulary lesson (Claude)', async (setStatus) => {
-    setStatus('busy', `Generating ${level.toUpperCase()} lesson via Claude…`);
-    const res = await sw('LESSON_GENERATE', { url: state.url, level });
-    setStatus('ok', res.cached ? `Lesson ready (cached) ✓` : `Lesson ready ✓`);
-    return true;
+  const abortBtn = document.createElement('button');
+  abortBtn.className = 'action-btn danger';
+  abortBtn.textContent = 'Abort';
+  abortBtn.addEventListener('click', async () => {
+    abortBtn.disabled = true;
+    abortBtn.textContent = 'Aborting…';
+    try { await sw('PIPELINE_ABORT', { url: state.url }); }
+    catch (_) { abortBtn.disabled = false; abortBtn.textContent = 'Abort'; }
   });
+  const abortRow = document.createElement('div');
+  abortRow.style.cssText = 'margin-top:8px;text-align:right';
+  abortRow.appendChild(abortBtn);
+  ui.appendChild(abortRow);
 
-  if (hasLesson) {
-    step2.markDone(`${level.toUpperCase()} lesson ready ✓`);
-  } else {
-    step2.btn.disabled = !alreadyReady;
-    step1.onSuccess = () => { step2.btn.disabled = false; };
-  }
-  ui.appendChild(step2.el);
+  let current = 0;
+  const onMsg = (m) => {
+    if (m?.type === 'PIPELINE_PROGRESS' && m.url === state.url) apply(m);
+  };
+  const detach = () => {
+    chrome.runtime.onMessage.removeListener(onMsg);
+    if (activeProgressListener === onMsg) activeProgressListener = null;
+  };
+  const apply = (m) => {
+    if (m.stage === 'done' || m.stage === 'cancelled') {
+      detach();
+      renderPipeline(state);
+      return;
+    }
+    if (m.stage === 'error') {
+      detach();
+      renderPipeline(state, { lastError: m.detail });
+      return;
+    }
+    current = STAGE_TO_STEP[m.stage] ?? current;
+    steps.forEach((s, i) => s.set(i < current ? 'ok' : i === current ? 'busy' : 'pending',
+      i === current ? m.detail : undefined));
+  };
+  chrome.runtime.onMessage.addListener(onMsg);
+  activeProgressListener = onMsg;
+  apply(seedProgress || { stage: 'download', detail: 'Starting…' });
+}
+
+// Done view: episode + lesson metadata + delete.
+function renderDone(state, ui, episode, lessons) {
+  let cues = [];
+  try { cues = JSON.parse(episode.transcript || '[]'); } catch (_) {}
+  const lastEnd = cues.reduce((max, c) => Math.max(max, c.end || 0), 0);
+
+  const head = document.createElement('div');
+  head.className = 'done-head';
+  head.textContent = lessons.length > 1 ? `✓ ${lessons.length} lessons ready` : '✓ Lesson ready';
+  ui.appendChild(head);
+
+  const metaDiv = document.createElement('div');
+  metaDiv.style.marginBottom = '10px';
+  const metaRow = (label, val) => {
+    const row = document.createElement('div');
+    row.className = 'pipeline-row';
+    row.innerHTML = `<span class="pipeline-label">${label}</span><span class="pipeline-val"></span>`;
+    row.querySelector('.pipeline-val').textContent = val;
+    metaDiv.appendChild(row);
+  };
+  if (episode.title) metaRow('Episode', episode.title);
+  metaRow('Language', ISO_NAMES[episode.audio_lang] || episode.audio_lang || '—');
+  metaRow('Transcript', `${cues.length} cues${lastEnd ? ` · ~${Math.max(1, Math.round(lastEnd / 60))} min` : ''}`);
+  const sorted = [...lessons].sort((a, b) => a.level.localeCompare(b.level, undefined, { numeric: true }));
+  metaRow(sorted.length > 1 ? 'Quizzes' : 'Quiz', sorted.map((l) => `${l.level.toUpperCase()} (${l.items} items)`).join(', '));
+  ui.appendChild(metaDiv);
 
   const note = document.createElement('div');
   note.className = 'pipeline-note';
-  note.innerHTML = `After step 2: reload the page — the quiz runs automatically during playback. Browse words in <a id="open-opts-link">Extension Settings</a>.`;
+  note.innerHTML = `Reload the page — the quiz runs automatically during playback. Browse words in <a id="open-opts-link">Extension Settings</a>.`;
   note.querySelector('#open-opts-link').addEventListener('click', () => {
     chrome.runtime.openOptionsPage();
   });
   ui.appendChild(note);
-}
 
-// Audio (native helper) path — yt-dlp/ffmpeg/Whisper via the service worker,
-// which owns the native port so the job survives the popup closing.
-function progressLabel(m) {
-  if (m.stage === 'done')  return 'Transcribed ✓';
-  if (m.stage === 'error') return 'Error: ' + (m.detail || 'failed').slice(0, 60);
-  // The helper already sends a human-readable `detail` for each stage
-  // (e.g. "Transcribing part 1/2…") — prefer it, with a stage fallback.
-  if (m.detail) return m.detail;
-  switch (m.stage) {
-    case 'download':   return 'Downloading audio…';
-    case 'transcribe': return 'Transcribing…';
-    case 'subtitles':  return 'Fetching English subtitles…';
-    default:           return 'Working…';
-  }
-}
-
-// Re-attach a freshly opened popup to a transcription already running in the
-// service worker: mirror its progress, and rebuild the pipeline once it ends so
-// the steps reflect the final DB state (ready → done, or error).
-function reattachToJob(state, step1) {
-  const onMsg = (m) => {
-    if (m?.type !== 'PIPELINE_PROGRESS' || m.url !== state.url) return;
-    if (m.stage === 'done' || m.stage === 'error') {
-      chrome.runtime.onMessage.removeListener(onMsg);
-      renderPipeline(state);
-    } else {
-      step1.markBusy(progressLabel(m));
+  // Two-click confirm (native confirm() dialogs are unreliable in MV3 popups).
+  const delLabel = lessons.length > 1 ? 'Delete lessons' : 'Delete lesson';
+  const delBtn = document.createElement('button');
+  delBtn.className = 'action-btn danger';
+  delBtn.textContent = delLabel;
+  let armed = false;
+  delBtn.addEventListener('click', async () => {
+    if (!armed) {
+      armed = true;
+      delBtn.textContent = `Really delete transcript, lesson${lessons.length > 1 ? 's' : ''} & quiz history?`;
+      setTimeout(() => { armed = false; delBtn.textContent = delLabel; }, 4000);
+      return;
     }
-  };
-  chrome.runtime.onMessage.addListener(onMsg);
-}
-
-async function runAudioPipeline(state, hlsStream, enSource, language, setStatus) {
-  setStatus('busy', 'Starting native helper…');
-  const onMsg = (m) => {
-    if (m?.type === 'PIPELINE_PROGRESS' && m.url === state.url) setStatus('busy', progressLabel(m));
-  };
-  chrome.runtime.onMessage.addListener(onMsg);
-  try {
-    const res = await sw('PIPELINE_TRANSCRIBE_AUDIO', {
-      url: state.url,
-      hlsUrl: hlsStream.url,
-      english: enSource ? enSource.english : undefined,
-      language,
-      title: state.title || undefined,
-    });
-    setStatus('ok', `Transcribed ${res.segments} cues ✓`);
-    return true;
-  } finally {
-    chrome.runtime.onMessage.removeListener(onMsg);
-  }
-}
-
-function makeStep(num, label, action) {
-  const el = document.createElement('div');
-  el.className = 'pipeline-step';
-
-  const numEl = document.createElement('span');
-  numEl.className = 'step-num';
-  numEl.textContent = num;
-
-  const labelEl = document.createElement('span');
-  labelEl.className = 'step-label';
-  labelEl.textContent = label;
-
-  const statusEl = document.createElement('span');
-  statusEl.className = 'step-status';
-
-  const btn = document.createElement('button');
-  btn.className = 'action-btn primary';
-  btn.textContent = 'Run';
-
-  el.append(numEl, labelEl, statusEl, btn);
-
-  let onSuccess = null;
-
-  const setStatus = (type, msg) => {
-    statusEl.textContent = msg;
-    statusEl.className = `step-status ${type}`;
-  };
-
-  btn.addEventListener('click', async () => {
-    btn.disabled = true;
-    btn.textContent = '…';
+    delBtn.disabled = true;
+    delBtn.textContent = 'Deleting…';
     try {
-      await action(setStatus);
-      btn.textContent = '✓';
-      if (onSuccess) onSuccess();
+      await sw('DB_DELETE_EPISODE', { id: episode.id });
+      renderPipeline(state);
     } catch (e) {
-      setStatus('err', e.message.slice(0, 60));
-      btn.textContent = 'Retry';
-      btn.disabled = false;
+      delBtn.disabled = false;
+      delBtn.textContent = 'Delete failed: ' + e.message.slice(0, 40);
     }
   });
-
-  const step = {
-    el, btn,
-    get onSuccess() { return onSuccess; },
-    set onSuccess(fn) { onSuccess = fn; },
-    markDone(msg) { setStatus('ok', msg); btn.textContent = '✓'; btn.disabled = true; if (onSuccess) onSuccess(); },
-    markBusy(msg) { setStatus('busy', msg); btn.textContent = '…'; btn.disabled = true; },
-    markErr(msg)  { setStatus('err', msg.slice(0, 60)); btn.textContent = 'Retry'; btn.disabled = false; },
-  };
-  return step;
+  const delRow = document.createElement('div');
+  delRow.style.cssText = 'margin-top:8px;text-align:right';
+  delRow.appendChild(delBtn);
+  ui.appendChild(delRow);
 }
 
 document.querySelectorAll('.tab-btn').forEach(btn => {

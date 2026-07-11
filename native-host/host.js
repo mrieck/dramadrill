@@ -20,14 +20,15 @@
  *   ← { action: 'ping' }
  *   → { type: 'pong', tools: { ffmpeg, ffprobe, ytDlp } }
  *   ← { action: 'transcribe', hlsUrl, audioLang, openaiKey, englishSrtUrl? }
+ *       audioLang 'auto' (or absent) = let Whisper detect the language
  *   → { type: 'progress', stage, detail }      (many; detail:'heartbeat' ~8s)
- *   → { type: 'result', cues, englishCues, englishSrtRaw }
+ *   → { type: 'result', cues, detectedLang, englishCues, englishSrtRaw }
+ *       detectedLang = Whisper's language name (e.g. "japanese")
  *   → { type: 'error', message }
  */
 
 const fs = require('fs');
 const fsp = require('fs/promises');
-const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 
@@ -37,8 +38,16 @@ const MAX_BYTES = 24.5 * 1024 * 1024; // stay safely under Whisper's 25MB limit
 const CHUNK_SECONDS = 10 * 60;        // 10-minute Whisper chunks
 const HEARTBEAT_MS = 8000;            // keep the MV3 service worker alive
 
-const TMP_DIR = path.join(os.tmpdir(), 'dramadrill');
-fs.mkdirSync(TMP_DIR, { recursive: true });
+// Downloaded audio is kept here (dramadrill/audio/) so it can be inspected
+// after a run — deliberately NOT the OS temp dir, and deliberately not deleted.
+const AUDIO_DIR = path.join(__dirname, '..', 'audio');
+fs.mkdirSync(AUDIO_DIR, { recursive: true });
+
+// Generated lessons/quizzes are mirrored to files here (dramadrill/lessons/) —
+// the source of truth stays in the extension's IndexedDB, but it's handy to have
+// the raw JSON on disk.
+const LESSONS_DIR = path.join(__dirname, '..', 'lessons');
+fs.mkdirSync(LESSONS_DIR, { recursive: true });
 
 // ── Native messaging wire format ────────────────────────────────────────────
 function send(msg) {
@@ -180,13 +189,63 @@ function segmentsToArray(segments, offset = 0) {
     .filter((s) => s.text);
 }
 
+// Whisper reports the detected language as an English name; its `language`
+// request param wants an ISO-639-1 code. Used to lock every chunk to the
+// language detected by the middle-of-episode probe below.
+const NAME_TO_ISO = { japanese: 'ja', korean: 'ko', chinese: 'zh', english: 'en' };
+
+const PROBE_SECONDS = 90;
+
+// Detect the spoken language from a short, dialogue-heavy slice taken from the
+// MIDDLE of the episode. Dramas routinely open on music / vocals, and Whisper's
+// language auto-detect only reads the opening seconds of whatever it's given —
+// so detecting off chunk 0 (or the whole file) mislabels e.g. Japanese audio as
+// "english". Returns Whisper's language name (e.g. "japanese"), or null on any
+// failure so the caller can fall back to per-chunk auto-detect.
+async function detectLanguageFromMiddle(audioPath, openaiKey, duration) {
+  let probePath = audioPath;
+  let temp = null;
+  try {
+    if (duration > PROBE_SECONDS) {
+      const start = Math.max(0, duration / 2 - PROBE_SECONDS / 2);
+      temp = audioPath.replace(/\.mp3$/, '_probe.mp3');
+      await run('ffmpeg', [
+        '-y', '-i', audioPath,
+        '-ss', String(start), '-t', String(PROBE_SECONDS),
+        '-c:a', 'libmp3lame', '-b:a', '128k', temp,
+      ]);
+      probePath = temp;
+    }
+    progress('transcribe', 'Detecting language…');
+    const r = await whisper(probePath, openaiKey, null);
+    return r.language || null;
+  } catch (_) {
+    return null;
+  } finally {
+    if (temp) await fsp.rm(temp, { force: true }).catch(() => {});
+  }
+}
+
+// Returns { cues, language }. `lang` (ISO code) may be null — in that case the
+// language is detected from a middle slice (see detectLanguageFromMiddle) and
+// used as the hint for every chunk; `language` is its detected name.
 async function transcribeAudio(audioPath, openaiKey, lang) {
   const duration = await getAudioDuration(audioPath);
 
+  // Auto mode: pin the language from a dialogue-heavy middle slice, not the
+  // (often musical) intro, then lock every chunk to it. An explicit `lang` hint
+  // skips the probe.
+  let hint = lang;             // ISO hint for Whisper
+  let detected = null;         // Whisper's language name
+  if (!hint) {
+    detected = await detectLanguageFromMiddle(audioPath, openaiKey, duration);
+    if (detected) hint = NAME_TO_ISO[String(detected).toLowerCase()] || null;
+  }
+
   if (duration <= CHUNK_SECONDS) {
     progress('transcribe', 'Transcribing audio…');
-    const r = await whisper(audioPath, openaiKey, lang);
-    return segmentsToArray(r.segments, 0);
+    const r = await whisper(audioPath, openaiKey, hint);
+    return { cues: segmentsToArray(r.segments, 0), language: detected || r.language || lang };
   }
 
   const numChunks = Math.ceil(duration / CHUNK_SECONDS);
@@ -203,13 +262,15 @@ async function transcribeAudio(audioPath, openaiKey, lang) {
         '-c:a', 'libmp3lame', '-b:a', '128k', chunkPath,
       ]);
       progress('transcribe', `Transcribing part ${i + 1}/${numChunks}…`);
-      const r = await whisper(chunkPath, openaiKey, lang);
+      const r = await whisper(chunkPath, openaiKey, hint);
+      // Probe failed → fall back to the first chunk's own detection.
+      if (!detected) detected = r.language || null;
       all.push(...segmentsToArray(r.segments, offset));
     }
   } finally {
     for (const p of chunkPaths) await fsp.rm(p, { force: true });
   }
-  return all;
+  return { cues: all, language: detected || lang };
 }
 
 function parseSrt(text) {
@@ -244,16 +305,20 @@ async function handleTranscribe({ hlsUrl, audioLang, openaiKey, englishSrtUrl })
   const ytDlp = resolveYtDlp();
   if (!ytDlp) throw new Error('yt-dlp not found — install it and reload.');
 
-  const lang = audioLang || 'ja';
-  const rawPath = path.join(TMP_DIR, `ep_${Date.now()}.mp3`);
-  const cleanup = [rawPath, rawPath.replace(/\.mp3$/, '.mp4')];
+  // 'auto' / absent → no yt-dlp track filter, no Whisper hint (auto-detect).
+  const lang = audioLang && audioLang !== 'auto' ? audioLang : null;
+  const rawPath = path.join(AUDIO_DIR, `ep_${Date.now()}.mp3`);
+  // The final mp3 (audioPath) is kept in AUDIO_DIR for inspection; only the
+  // transient container .mp4 is cleaned up (resized copies + chunks delete
+  // themselves as they go).
+  let audioPath = rawPath;
+  const transient = [rawPath.replace(/\.mp3$/, '.mp4')];
 
   try {
     progress('download', 'Downloading audio…');
     await downloadAudio(ytDlp, hlsUrl, rawPath, lang);
 
     // yt-dlp may emit .mp3 or (container-dependent) .mp4 — normalise to mp3.
-    let audioPath = rawPath;
     if (!fs.existsSync(audioPath)) {
       const mp4 = rawPath.replace(/\.mp3$/, '.mp4');
       if (fs.existsSync(mp4)) {
@@ -266,9 +331,8 @@ async function handleTranscribe({ hlsUrl, audioLang, openaiKey, englishSrtUrl })
     }
 
     audioPath = await ensureUnder25MB(audioPath);
-    cleanup.push(audioPath);
 
-    const cues = await transcribeAudio(audioPath, openaiKey, lang);
+    const { cues, language } = await transcribeAudio(audioPath, openaiKey, lang);
 
     let englishCues = [], englishSrtRaw = '';
     if (englishSrtUrl) {
@@ -283,10 +347,23 @@ async function handleTranscribe({ hlsUrl, audioLang, openaiKey, englishSrtUrl })
       }
     }
 
-    send({ type: 'result', cues, englishCues, englishSrtRaw });
+    send({ type: 'result', cues, detectedLang: language, englishCues, englishSrtRaw });
   } finally {
-    for (const f of cleanup) await fsp.rm(f, { force: true }).catch(() => {});
+    // Keep the final mp3 (audioPath); drop only transient intermediates.
+    for (const f of transient) {
+      if (f !== audioPath) await fsp.rm(f, { force: true }).catch(() => {});
+    }
+    process.stderr.write(`[dramadrill] audio kept at ${audioPath}\n`);
   }
+}
+
+// Write a generated lesson to dramadrill/lessons/<name>.json.
+async function handleSaveLesson({ name, data }) {
+  const safe = String(name || `lesson_${Date.now()}`).replace(/[^a-z0-9_.-]/gi, '_');
+  const outPath = path.join(LESSONS_DIR, `${safe}.json`);
+  await fsp.writeFile(outPath, JSON.stringify(data ?? {}, null, 2));
+  process.stderr.write(`[dramadrill] lesson saved to ${outPath}\n`);
+  send({ type: 'saved', path: outPath });
 }
 
 // ── Dispatch ────────────────────────────────────────────────────────────────
@@ -297,6 +374,12 @@ async function dispatch(msg) {
 
   if (msg.action === 'ping') {
     send({ type: 'pong', tools: detectTools() });
+    return;
+  }
+
+  if (msg.action === 'save_lesson') {
+    try { await handleSaveLesson(msg); }
+    catch (err) { send({ type: 'error', message: String((err && err.message) || err) }); }
     return;
   }
 

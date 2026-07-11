@@ -1,6 +1,6 @@
 let settings = {
-  language: 'japanese',
   levels: {},          // per-language: { japanese:'n3', korean:'topik3', chinese:'hsk3' }
+  allLevels: false,    // generate lessons at every level of the detected language
   quizMode: 'minimal',
   anthropicKey: '',
   openaiKey: '',
@@ -48,66 +48,56 @@ async function loadSettings() {
   LANGS = await sw('GET_LANGUAGES');
 
   const stored = await chrome.storage.local.get([
-    'dramadrill_language', 'dramadrill_levels', 'dramadrill_level', 'dramadrill_quiz_mode',
+    'dramadrill_levels', 'dramadrill_level', 'dramadrill_all_levels', 'dramadrill_quiz_mode',
     'dramadrill_anthropic_key', 'dramadrill_openai_key',
   ]);
-  settings.language     = stored.dramadrill_language  || 'japanese';
   settings.levels       = stored.dramadrill_levels || {};
   // Migrate the old single JLPT `dramadrill_level` into the per-language map.
   if (!stored.dramadrill_levels && stored.dramadrill_level) settings.levels.japanese = stored.dramadrill_level;
+  settings.allLevels    = !!stored.dramadrill_all_levels;
   settings.quizMode     = stored.dramadrill_quiz_mode  || 'minimal';
   settings.anthropicKey = stored.dramadrill_anthropic_key || '';
   settings.openaiKey    = stored.dramadrill_openai_key || '';
 
-  const langInput = document.querySelector(`input[name="language"][value="${settings.language}"]`);
-  if (langInput) langInput.checked = true;
   const modeInput = document.querySelector(`input[name="quiz_mode"][value="${settings.quizMode}"]`);
   if (modeInput) modeInput.checked = true;
+  $('all-levels').checked = settings.allLevels;
 
   $('anthropic-key').value = settings.anthropicKey;
   $('openai-key').value = settings.openaiKey;
 
-  renderLevelGrid(settings.language);
+  populateLevelSelects();
   populateReviewLevels();
 }
 
 async function persistSettings() {
   await chrome.storage.local.set({
-    dramadrill_language:      settings.language,
     dramadrill_levels:        settings.levels,
+    dramadrill_all_levels:    settings.allLevels,
     dramadrill_quiz_mode:     settings.quizMode,
     dramadrill_anthropic_key: settings.anthropicKey,
     dramadrill_openai_key:    settings.openaiKey,
   });
-  chrome.storage.local.remove('dramadrill_level'); // superseded by dramadrill_levels
+  // Superseded keys: the single JLPT level and the "what am I studying"
+  // language (episodes are auto-detected from the audio now).
+  chrome.storage.local.remove(['dramadrill_level', 'dramadrill_language']);
 }
 
-// Render the level radio grid for the given language's framework (JLPT/HSK/TOPIK).
-function renderLevelGrid(language) {
-  const cfg = LANGS[language];
-  if (!cfg) return;
-  $('level-label').textContent = `Your ${cfg.framework} level`;
-  const grid = $('level-grid');
-  grid.innerHTML = '';
-  const current = settings.levels[language] || cfg.defaultLevel;
-  cfg.levels.forEach((l) => {
-    const lbl = document.createElement('label');
-    lbl.className = 'radio-opt';
-    lbl.innerHTML =
-      `<input type="radio" name="level" value="${l.value}" />` +
-      `<span class="opt-label">${l.short}</span><span class="opt-desc">${l.desc}</span>`;
-    if (l.value === current) lbl.querySelector('input').checked = true;
-    grid.appendChild(lbl);
-  });
-}
-
-// When the language changes, remember the outgoing language's picked level, then
-// show the new language's levels.
-function onLanguageChange(value) {
-  const prev = document.querySelector('input[name="level"]:checked');
-  if (prev) settings.levels[settings.language] = prev.value;
-  settings.language = value;
-  renderLevelGrid(settings.language);
+// Fill each language's level dropdown (Japanese/Korean/Chinese are all always
+// active — the studied language is detected per episode, not chosen here).
+function populateLevelSelects() {
+  for (const [key, cfg] of Object.entries(LANGS)) {
+    const sel = $(`level-${key}`);
+    if (!sel) continue;
+    sel.innerHTML = '';
+    cfg.levels.forEach((l) => {
+      const o = document.createElement('option');
+      o.value = l.value;
+      o.textContent = `${l.short} — ${l.desc}`;
+      sel.appendChild(o);
+    });
+    sel.value = settings.levels[key] || cfg.defaultLevel;
+  }
 }
 
 // Fill the review level dropdown with one optgroup per language.
@@ -125,8 +115,8 @@ function populateReviewLevels() {
     });
     sel.appendChild(og);
   }
-  const cfg = LANGS[settings.language];
-  sel.value = settings.levels[settings.language] || (cfg && cfg.defaultLevel);
+  const first = Object.keys(LANGS)[0];
+  sel.value = settings.levels[first] || (LANGS[first] && LANGS[first].defaultLevel);
 }
 
 // ── UI helpers ───────────────────────────────────────────────────────────
@@ -276,13 +266,11 @@ async function verifyOpenai() {
 }
 
 async function saveSettings() {
-  const levelInput = document.querySelector('input[name="level"]:checked');
-  if (!levelInput) {
-    setStatus('save-status', 'Please select a level.', 'status-error');
-    return;
+  for (const key of Object.keys(LANGS)) {
+    const sel = $(`level-${key}`);
+    if (sel) settings.levels[key] = sel.value;
   }
-  settings.language = document.querySelector('input[name="language"]:checked')?.value || 'japanese';
-  settings.levels[settings.language] = levelInput.value;
+  settings.allLevels    = $('all-levels').checked;
   settings.quizMode     = document.querySelector('input[name="quiz_mode"]:checked')?.value || 'minimal';
   settings.anthropicKey = $('anthropic-key').value.trim();
   settings.openaiKey    = $('openai-key').value.trim();
@@ -290,10 +278,6 @@ async function saveSettings() {
   await persistSettings();
   setStatus('save-status', 'Saved!', 'status-ok');
   setTimeout(() => setStatus('save-status', '', ''), 2000);
-
-  // Keep the review browser in sync with the chosen language + level.
-  $('review-level').value = settings.levels[settings.language];
-  loadReviewEpisodes();
 }
 
 // ── Review: episode list ─────────────────────────────────────────────────
@@ -495,8 +479,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('native-check-btn').addEventListener('click', refreshNativeStatus);
   $('review-refresh').addEventListener('click', loadReviewEpisodes);
   $('review-level').addEventListener('change', loadReviewEpisodes);
-  document.querySelectorAll('input[name="language"]').forEach((r) =>
-    r.addEventListener('change', (e) => onLanguageChange(e.target.value)));
 
   initSetup();
 

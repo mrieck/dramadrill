@@ -241,7 +241,19 @@
     .action-btn:disabled { opacity:0.4; cursor:default; }
     .action-btn.primary { background:var(--accent-btn); color:#fff; border:none; }
     .action-btn.primary:hover { background:var(--accent-btn-hover); }
+    .action-btn.danger { color:var(--status-error); border-color:var(--status-error); background:none; }
+    .action-btn.danger:hover { background:rgba(220,38,38,0.1); color:var(--status-error); }
+    .run-btn {
+      display:block; width:100%; padding:10px 12px; margin-bottom:6px;
+      font-size:13px; font-weight:600; background:var(--accent-btn); color:#fff;
+      border:none; border-radius:6px; cursor:pointer;
+    }
+    .run-btn:hover { background:var(--accent-btn-hover); }
+    .run-btn:disabled { opacity:0.5; cursor:default; }
+    .step-pending .step-label { color:var(--text-faint); }
+    .done-head { font-size:13px; font-weight:600; color:var(--status-ok); margin-bottom:8px; }
     .pipeline-note { font-size:11px; color:var(--text-faint); margin-top:6px; }
+    .pipeline-note.err { color:var(--status-error); margin-bottom:6px; }
     .pipeline-note a { color:var(--accent); cursor:pointer; text-decoration:underline; }
   </style>
 </head>
