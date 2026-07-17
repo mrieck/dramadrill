@@ -18,7 +18,8 @@
  *
  * Protocol (matches ../extension/background/native.js):
  *   ← { action: 'ping' }
- *   → { type: 'pong', tools: { ffmpeg, ffprobe, ytDlp } }
+ *   → { type: 'pong', tools: { ffmpeg, ffprobe, ytDlp, ytDlpVersion,
+ *                              jsRuntime, jsRuntimeVersion, youtubeReady } }
  *   ← { action: 'transcribe', hlsUrl, audioLang, openaiKey, englishSrtUrl? }
  *       audioLang 'auto' (or absent) = let Whisper detect the language
  *   → { type: 'progress', stage, detail }      (many; detail:'heartbeat' ~8s)
@@ -30,9 +31,23 @@
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
+const os = require('os');
 const { spawn, spawnSync } = require('child_process');
 
 if (!globalThis.File) globalThis.File = require('node:buffer').File;
+
+// Chrome launches native-messaging hosts with a minimal PATH, so a user-installed
+// Deno / yt-dlp under ~/.deno/bin, ~/.local/bin or Homebrew wouldn't be found —
+// and yt-dlp needs to spawn Deno to solve YouTube's n-challenge. Prepend the usual
+// locations (install.sh also pins exact paths via DRAMADRILL_* env vars).
+const EXTRA_BIN_DIRS = [
+  process.env.DRAMADRILL_DENO && path.dirname(process.env.DRAMADRILL_DENO),
+  path.join(os.homedir(), '.deno', 'bin'),
+  path.join(os.homedir(), '.local', 'bin'),
+  '/opt/homebrew/bin',
+  '/usr/local/bin',
+].filter(Boolean);
+process.env.PATH = [...EXTRA_BIN_DIRS, process.env.PATH || ''].join(path.delimiter);
 
 const MAX_BYTES = 24.5 * 1024 * 1024; // stay safely under Whisper's 25MB limit
 const CHUNK_SECONDS = 10 * 60;        // 10-minute Whisper chunks
@@ -60,12 +75,18 @@ function send(msg) {
 const progress = (stage, detail) => send({ type: 'progress', stage, detail });
 
 // ── Tool detection ──────────────────────────────────────────────────────────
-// yt-dlp may be a standalone binary or the `yt_dlp` python module. Resolve once.
+// YouTube extraction moves fast, so we prefer a yt-dlp we control over whatever a
+// distro shipped (Debian/Mint's apt build is often a year+ stale and can't fetch
+// YouTube at all). Resolution order: path pinned by install.sh → the binary we
+// bundled under native-host/bin → PATH → the `yt_dlp` python module.
 function resolveYtDlp() {
-  if (spawnSync('yt-dlp', ['--version']).status === 0) return { cmd: 'yt-dlp', pre: [] };
-  if (spawnSync('python3', ['-m', 'yt_dlp', '--version']).status === 0) {
-    return { cmd: 'python3', pre: ['-m', 'yt_dlp'] };
-  }
+  const ok = (cmd, pre = []) => { try { return spawnSync(cmd, [...pre, '--version']).status === 0; } catch (_) { return false; } };
+  const pinned = process.env.DRAMADRILL_YTDLP;
+  if (pinned && fs.existsSync(pinned) && ok(pinned)) return { cmd: pinned, pre: [] };
+  const bundled = path.join(__dirname, 'bin', 'yt-dlp');
+  if (fs.existsSync(bundled) && ok(bundled)) return { cmd: bundled, pre: [] };
+  if (ok('yt-dlp')) return { cmd: 'yt-dlp', pre: [] };
+  if (ok('python3', ['-m', 'yt_dlp'])) return { cmd: 'python3', pre: ['-m', 'yt_dlp'] };
   return null;
 }
 
@@ -73,11 +94,54 @@ function hasTool(cmd, args = ['-version']) {
   try { return spawnSync(cmd, args).status === 0; } catch (_) { return false; }
 }
 
+// First line of `<cmd> <args>` output (its version), or null if it isn't runnable.
+function toolVersion(cmd, args) {
+  try {
+    const r = spawnSync(cmd, args, { encoding: 'utf8' });
+    if (r.status !== 0) return null;
+    return ((r.stdout || r.stderr || '').trim().split('\n')[0] || '').trim() || null;
+  } catch (_) { return null; }
+}
+
+// YouTube's n-challenge can only be solved by an external JS runtime: Deno (≥2.3,
+// auto-detected + preferred by yt-dlp) or Node ≥22. Our helper's own Node may be
+// 18, so Deno is the reliable choice. Returns the usable runtime, or null.
+function detectJsRuntime() {
+  const deno = toolVersion('deno', ['--version']); // "deno 2.x.y (...)"
+  if (deno) return { name: 'deno', version: deno.replace(/^deno\s+/, ''), usable: true };
+  const node = toolVersion('node', ['--version']); // "v22.1.0"
+  if (node) {
+    const major = parseInt(node.replace(/^v/, ''), 10);
+    return { name: 'node', version: node.replace(/^v/, ''), usable: major >= 22 };
+  }
+  return null;
+}
+
+// YouTube needs browser cookies (bot-detection) + a JS runtime (n-challenge), so
+// it stays a special case for cookies/captions below. The (?:^|//|.) anchor keeps
+// a bare host (vimeo.com), a subdomain (www.vimeo.com), and the scheme boundary
+// (//vimeo.com) all matching, without matching e.g. notyoutube.com.
+const isYouTube = (u) => /(?:^|\/\/|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)/i.test(u || '');
+
+// Sites yt-dlp has a first-class extractor for: we were handed the *page* URL, so
+// yt-dlp's own downloader does the work. Mirror of extractorSourceUrl's host list
+// in the extension (popup.js / content.js) — keep in sync.
+const isExtractorSite = (u) => isYouTube(u) ||
+  /(?:^|\/\/|\.)(dailymotion\.com|dai\.ly|vimeo\.com|bilibili\.com|nicovideo\.jp|ok\.ru|odnoklassniki\.ru|vk\.com|vkvideo\.ru)/i.test(u || '');
+
 function detectTools() {
+  const yt = resolveYtDlp();
+  const js = detectJsRuntime();
   return {
     ffmpeg: hasTool('ffmpeg', ['-version']),
     ffprobe: hasTool('ffprobe', ['-version']),
-    ytDlp: !!resolveYtDlp(),
+    ytDlp: !!yt,
+    ytDlpVersion: yt ? toolVersion(yt.cmd, [...yt.pre, '--version']) : null,
+    jsRuntime: js ? js.name : null,
+    jsRuntimeVersion: js ? js.version : null,
+    // YouTube only works with an up-to-date yt-dlp AND a usable JS runtime for the
+    // n-challenge; HLS/DASH sites need neither, hence a separate flag.
+    youtubeReady: !!(yt && js && js.usable),
   };
 }
 
@@ -106,25 +170,70 @@ function killActive() {
 
 // ── Pipeline steps ──────────────────────────────────────────────────────────
 async function downloadAudio(ytDlp, hlsUrl, outPath, audioLang) {
-  const args = [
-    ...ytDlp.pre,
-    '-x', '--audio-format', 'mp3',
-    '--audio-quality', '0',
-    '--downloader', 'ffmpeg',
-    '--hls-use-mpegts',
-    '--no-playlist',
-    '--no-check-certificates',
-    '--force-ipv4',
-    '--retries', '3',
-  ];
-  // DASH manifests (e.g. multi-dub) carry several audio tracks — prefer the one
-  // whose language matches, then fall back to best. Single-track HLS is
-  // unaffected by the /bestaudio/best tail.
-  if (audioLang) {
-    args.push('-f', `bestaudio[language^=${audioLang}]/ba[language^=${audioLang}]/bestaudio/best`);
+  const args = [...ytDlp.pre, '-x', '--audio-format', 'mp3', '--audio-quality', '0'];
+
+  if (isExtractorSite(hlsUrl)) {
+    // yt-dlp-native site, handed the page URL: use yt-dlp's OWN downloader, not
+    // ffmpeg. yt-dlp sends the required headers/cookies (and, on YouTube, deciphers
+    // the `n` throttling param); handing ffmpeg the raw CDN URL loses those and
+    // 403s. So NO --downloader/--hls-use-mpegts here. YouTube additionally needs
+    // browser cookies to get past bot-detection.
+    args.push('--no-playlist', '--force-ipv4', '--retries', '3', '-f', 'bestaudio/best');
+    if (isYouTube(hlsUrl)) args.push('--cookies-from-browser', 'chrome');
+  } else {
+    // HLS/DASH sites: ffmpeg as the downloader handles segmented streams.
+    args.push(
+      '--downloader', 'ffmpeg', '--hls-use-mpegts',
+      '--no-playlist', '--no-check-certificates', '--force-ipv4', '--retries', '3',
+    );
+    // DASH manifests (e.g. multi-dub) carry several audio tracks — prefer the one
+    // whose language matches, then fall back to best. Single-track HLS is
+    // unaffected by the /bestaudio/best tail.
+    if (audioLang) {
+      args.push('-f', `bestaudio[language^=${audioLang}]/ba[language^=${audioLang}]/bestaudio/best`);
+    }
   }
   args.push('-o', outPath, hlsUrl);
   await run(ytDlp.cmd, args);
+}
+
+// Fetch YouTube's own English captions (manual preferred over auto) via yt-dlp as
+// optional translation context for Claude. Returns { raw, cues } or null on any
+// failure — captions are never required for a lesson.
+async function fetchYouTubeEnglishSrt(ytDlp, videoUrl) {
+  const base = path.join(AUDIO_DIR, `subs_${Date.now()}`);
+  try {
+    await run(ytDlp.cmd, [
+      ...ytDlp.pre,
+      '--skip-download',
+      '--write-subs', '--write-auto-subs',
+      '--sub-langs', 'en.*',
+      '--convert-subs', 'srt',
+      '--cookies-from-browser', 'chrome',
+      '--no-playlist', '--force-ipv4',
+      '-o', base, videoUrl,
+    ]);
+  } catch (_) { return null; }
+  // yt-dlp writes `<base>.<lang>.srt` (e.g. subs_123.en.srt / .en-orig.srt).
+  const dir = path.dirname(base);
+  const prefix = path.basename(base);
+  let file = null;
+  try {
+    const cands = (await fsp.readdir(dir))
+      .filter((f) => f.startsWith(prefix) && f.endsWith('.srt'))
+      // Prefer a manual `.en.srt` over auto-generated variants.
+      .sort((a, b) => (/\.en\.srt$/i.test(b) ? 1 : 0) - (/\.en\.srt$/i.test(a) ? 1 : 0));
+    if (cands.length) file = path.join(dir, cands[0]);
+  } catch (_) {}
+  if (!file) return null;
+  try {
+    const raw = await fsp.readFile(file, 'utf8');
+    return { raw, cues: parseSrt(raw) };
+  } catch (_) {
+    return null;
+  } finally {
+    await fsp.rm(file, { force: true }).catch(() => {});
+  }
 }
 
 async function ensureUnder25MB(filePath) {
@@ -345,6 +454,12 @@ async function handleTranscribe({ hlsUrl, audioLang, openaiKey, englishSrtUrl })
         // English context is optional — don't fail the whole job over it.
         progress('subtitles', `English subtitles skipped (${e.message})`);
       }
+    } else if (isYouTube(hlsUrl)) {
+      // No subtitle URL from the page — pull YouTube's own English captions.
+      progress('subtitles', 'Fetching English subtitles…');
+      const srt = await fetchYouTubeEnglishSrt(ytDlp, hlsUrl);
+      if (srt) { englishCues = srt.cues; englishSrtRaw = srt.raw; }
+      else progress('subtitles', 'No English subtitles found');
     }
 
     send({ type: 'result', cues, detectedLang: language, englishCues, englishSrtRaw });

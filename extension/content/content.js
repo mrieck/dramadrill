@@ -270,11 +270,48 @@ function pageTitle() {
   return raw.replace(/\s*[-|–—]\s*[^-|–—]*(kisskh|kiss kh|youtube)[^-|–—]*$/i, '').trim() || raw;
 }
 
+// Sites yt-dlp has a first-class extractor for — hand it the *page* URL instead
+// of sniffing a raw HLS/DASH stream. Returns a canonical, key-stable URL for a
+// recognised video page, else null. Duplicated verbatim in popup.js (vanilla
+// content scripts can't import) — keep in sync; mirror in host.js:isExtractorSite.
+function extractorSourceUrl(href) {
+  let u;
+  try { u = new URL(href); } catch (_) { return null; }
+  const host = u.hostname.replace(/^www\.|^m\./, '');
+  const p = u.pathname;
+  let m;
+
+  if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+    if (p === '/watch' && u.searchParams.get('v')) return `https://www.youtube.com/watch?v=${u.searchParams.get('v')}`;
+    if ((m = p.match(/^\/shorts\/([^/]+)/))) return `https://www.youtube.com/watch?v=${m[1]}`;
+    return null;
+  }
+  if (host === 'youtu.be') { const id = p.slice(1).split('/')[0]; return id ? `https://www.youtube.com/watch?v=${id}` : null; }
+
+  if (host === 'dailymotion.com' && (m = p.match(/^\/video\/([^/?#]+)/))) return `https://www.dailymotion.com/video/${m[1]}`;
+  if (host === 'dai.ly') { const id = p.slice(1).split('/')[0]; return id ? `https://www.dailymotion.com/video/${id}` : null; }
+  if (host === 'vimeo.com' && (m = p.match(/^\/(\d+)(?:\/([0-9a-z]+))?/i))) return `https://vimeo.com/${m[1]}${m[2] ? '/' + m[2] : ''}`;
+  if (host === 'bilibili.com' && (m = p.match(/^\/video\/([^/?#]+)/))) return `https://www.bilibili.com/video/${m[1]}`;
+  if (host === 'nicovideo.jp' && (m = p.match(/^\/watch\/([^/?#]+)/))) return `https://www.nicovideo.jp/watch/${m[1]}`;
+  if ((host === 'ok.ru' || host === 'odnoklassniki.ru') && (m = p.match(/^\/video\/([^/?#]+)/))) return `https://ok.ru/video/${m[1]}`;
+  if ((host === 'vk.com' || host === 'vkvideo.ru') && (m = p.match(/^\/(video-?\d+_\d+)/))) return `https://vk.com/${m[1]}`;
+
+  return null;
+}
+
+// The DB keys episodes by URL, and the same page must resolve to the same key at
+// lesson-generation time (popup) and playback (lesson mode). Extractor sites churn
+// their URLs (YouTube's History-API &t=/&list=, tracking params), so collapse them
+// to the canonical form; every other site is keyed by its raw href unchanged.
+function canonicalUrl(href) {
+  return extractorSourceUrl(href) || href;
+}
+
 // Fire-and-forget: record one quiz answer so the review page can show accuracy.
 function recordAttempt(item, correct) {
   if (!lesson.level) return;
   sw('DB_RECORD_ATTEMPT', {
-    url: location.href,
+    url: canonicalUrl(location.href),
     level: lesson.level,
     word: item.word,
     reading: item.reading,
@@ -306,10 +343,11 @@ async function initLessonMode() {
   lesson.mode = stored.dramadrill_quiz_mode || 'minimal';
   const levels = stored.dramadrill_levels || (stored.dramadrill_level ? { japanese: stored.dramadrill_level } : {});
 
-  console.log('[DramaDrill] initLessonMode — url:', location.href);
+  const url = canonicalUrl(location.href);
+  console.log('[DramaDrill] initLessonMode — url:', url);
 
   try {
-    const episode = await sw('DB_GET_EPISODE', { url: location.href });
+    const episode = await sw('DB_GET_EPISODE', { url });
     if (!episode) {
       console.log('[DramaDrill] no episode record for this page — transcribe it first');
       return;
@@ -330,7 +368,7 @@ async function initLessonMode() {
     // Backfill the episode title from the page if the DB doesn't have one yet.
     if (!episode.title) {
       const t = pageTitle();
-      if (t) sw('DB_UPDATE_EPISODE', { url: location.href, patch: { title: t } }).catch(() => {});
+      if (t) sw('DB_UPDATE_EPISODE', { url, patch: { title: t } }).catch(() => {});
     }
 
     const data = await sw('DB_GET_LESSON', { episodeId: episode.id, level });
@@ -978,7 +1016,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       domHits: state.domHits,
       videoStreams: state.videoStreams,
       youtubeTimedtext: state.youtubeTimedtext,
-      url: location.href,
+      url: canonicalUrl(location.href),
       title: pageTitle(),
       timestamp: Date.now(),
     });

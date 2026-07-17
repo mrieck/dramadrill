@@ -39,17 +39,88 @@ if [ "$NODE_MAJOR" -lt 18 ]; then
   exit 1
 fi
 
-warn_missing() { command -v "$1" >/dev/null 2>&1 || echo "  ⚠ $2 not found — transcription needs it. ($3)"; }
 echo "Checking pipeline tools:"
-warn_missing ffmpeg  "ffmpeg"  "apt install ffmpeg  |  brew install ffmpeg"
-warn_missing ffprobe "ffprobe" "ships with ffmpeg"
-if ! command -v yt-dlp >/dev/null 2>&1 && ! python3 -m yt_dlp --version >/dev/null 2>&1; then
-  echo "  ⚠ yt-dlp not found — transcription needs it. (pip install -U yt-dlp)"
+command -v ffmpeg  >/dev/null 2>&1 || echo "  ⚠ ffmpeg not found — transcription needs it.  (apt install ffmpeg  |  brew install ffmpeg)"
+command -v ffprobe >/dev/null 2>&1 || echo "  ⚠ ffprobe not found (ships with ffmpeg)."
+
+# ── yt-dlp: install / refresh a recent standalone build we control ────────────
+# Distro (apt/Debian/Mint) yt-dlp is frequently a year+ stale and simply cannot
+# fetch YouTube any more. Pull the latest official standalone binary into bin/ so
+# the helper never depends on whatever the system happens to ship. `<bin> -U`
+# self-updates it later.
+OS="$(uname -s)"
+case "$OS" in
+  Linux)  YTDLP_ASSET="yt-dlp_linux" ;;
+  Darwin) YTDLP_ASSET="yt-dlp_macos" ;;
+  *)      YTDLP_ASSET="" ;;
+esac
+BIN_DIR="$HERE/bin"
+YTDLP_BIN="$BIN_DIR/yt-dlp"
+mkdir -p "$BIN_DIR"
+if [ -n "$YTDLP_ASSET" ]; then
+  echo "Fetching latest yt-dlp ($YTDLP_ASSET)…"
+  DL="https://github.com/yt-dlp/yt-dlp/releases/latest/download/$YTDLP_ASSET"
+  if curl -fL --retry 3 -o "$YTDLP_BIN.tmp" "$DL" 2>/dev/null && [ -s "$YTDLP_BIN.tmp" ]; then
+    chmod +x "$YTDLP_BIN.tmp"
+    if "$YTDLP_BIN.tmp" --version >/dev/null 2>&1; then
+      mv -f "$YTDLP_BIN.tmp" "$YTDLP_BIN"
+      echo "  ✓ yt-dlp $("$YTDLP_BIN" --version)"
+    else
+      rm -f "$YTDLP_BIN.tmp"; echo "  ⚠ Downloaded yt-dlp wouldn't run — falling back to system yt-dlp."
+    fi
+  else
+    rm -f "$YTDLP_BIN.tmp"; echo "  ⚠ Could not download yt-dlp (offline?) — falling back to system yt-dlp."
+  fi
+fi
+# Decide which yt-dlp the host should pin.
+if [ -x "$YTDLP_BIN" ]; then
+  PIN_YTDLP="$YTDLP_BIN"
+elif command -v yt-dlp >/dev/null 2>&1; then
+  PIN_YTDLP="$(command -v yt-dlp)"
+  echo "  ⚠ Using system yt-dlp ($("$PIN_YTDLP" --version 2>/dev/null)) — if YouTube fails, update it:"
+  echo "     \"$PIN_YTDLP\" -U   ||   pip install -U 'yt-dlp[default]'"
+else
+  PIN_YTDLP=""
+  echo "  ⚠ No yt-dlp available — transcription will fail until one is installed."
 fi
 
-# ── Wrapper: pins the node binary found now, robust to Chrome's minimal PATH ──
+# ── Deno: JS runtime that solves YouTube's n-challenge ────────────────────────
+# Since late 2025 yt-dlp needs an external JS runtime (Deno ≥2.3, or Node ≥22) to
+# get playable YouTube formats. Our helper's own Node may be 18, so we ensure Deno.
+# HLS/DASH sites (kisskh etc.) don't need this — YouTube does.
+find_deno() {
+  command -v deno 2>/dev/null && return 0
+  for d in "$HOME/.deno/bin/deno" /opt/homebrew/bin/deno /usr/local/bin/deno; do
+    [ -x "$d" ] && { printf '%s\n' "$d"; return 0; }
+  done
+  return 1
+}
+DENO_BIN="$(find_deno || true)"
+if [ -z "$DENO_BIN" ]; then
+  echo "Deno not found — installing it (needed for YouTube)…"
+  if curl -fsSL https://deno.land/install.sh | sh >/dev/null 2>&1; then
+    [ -x "$HOME/.deno/bin/deno" ] && DENO_BIN="$HOME/.deno/bin/deno"
+  fi
+fi
+if [ -n "$DENO_BIN" ] && [ -x "$DENO_BIN" ]; then
+  echo "  ✓ $("$DENO_BIN" --version 2>/dev/null | head -1)"
+else
+  DENO_BIN=""
+  echo "  ⚠ Deno not installed — YouTube won't work until it is (HLS/kisskh still will)."
+  echo "     Install from https://deno.land  (or: brew install deno), then re-run this script."
+fi
+DENO_DIR=""
+[ -n "$DENO_BIN" ] && DENO_DIR="$(dirname "$DENO_BIN")"
+
+# ── Wrapper: pin node + yt-dlp + deno paths, robust to Chrome's minimal PATH ──
+# Chrome launches this with a bare PATH, so we bake in the absolute paths resolved
+# above (and prepend deno's + our bin dir) — otherwise the host would silently
+# fall back to a stale /usr/bin yt-dlp or fail to find Deno.
 cat > "$WRAPPER" <<EOF
 #!/usr/bin/env bash
+export DRAMADRILL_YTDLP="$PIN_YTDLP"
+export DRAMADRILL_DENO="$DENO_BIN"
+export PATH="${DENO_DIR:+$DENO_DIR:}$BIN_DIR:\$PATH"
 exec "$NODE_BIN" "$HOST_JS" "\$@"
 EOF
 chmod +x "$WRAPPER" "$HOST_JS"

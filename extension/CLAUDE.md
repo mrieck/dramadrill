@@ -206,8 +206,23 @@ removes it on save.
 
 ## Target sites
 
-- **YouTube** — DOM overlay captions, timedtext intercept.
-- **kisskh.co** — XHR-fetched VTT/SRT intercepted in the main world (HLS `.m3u8`).
+Two kinds of source, decided by the URL:
+
+- **yt-dlp-native extractor sites** (YouTube, Dailymotion, Vimeo, Bilibili,
+  Niconico, OK.ru, VK) — yt-dlp has a real extractor, so there's **no** stream
+  detection: `extractorSourceUrl()` (duplicated verbatim in `popup.js` and
+  `content.js`, host list mirrored by `host.js:isExtractorSite`) recognises the
+  video *page* URL, canonicalises it (so URL churn / History-API params don't
+  desync the episode key), and the popup passes it straight through as `hlsUrl`.
+  The helper (`isExtractorSite`) then uses yt-dlp's **own** downloader with
+  `-f bestaudio/best` — never `--downloader ffmpeg`, which 403s on these CDNs.
+  **YouTube-only extras:** `--cookies-from-browser chrome` (bot-detection), an
+  external JS runtime for the n-challenge (Deno — installed by `install.sh`), and
+  `fetchYouTubeEnglishSrt()` for optional English caption context. Adding another
+  extractor site = add its host to `extractorSourceUrl` **and** `isExtractorSite`.
+- **kisskh.co** and other generic HLS sites — no yt-dlp extractor, so the real
+  video is sniffed from network traffic (`injected.js`) as an `.m3u8`, and the
+  helper downloads it via the `--downloader ffmpeg` HLS path.
 
 ### viki.com — NOT supported (DRM)
 

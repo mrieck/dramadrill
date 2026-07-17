@@ -204,9 +204,21 @@ async function refreshNativeStatus() {
     if (!res.installed) { cls = 'status-error'; text = '✗ Not installed — run install.sh (Setup → step 2)'; }
     else if (!res.tools) { cls = 'status-error'; text = '✗ Helper installed but not responding'; }
     else {
-      const missing = ['ffmpeg', 'ffprobe', 'ytDlp'].filter((t) => !res.tools[t]);
-      if (missing.length) { cls = 'status-error'; text = '✗ Missing: ' + missing.join(', ').replace('ytDlp', 'yt-dlp'); }
-      else { cls = 'status-ok'; text = '✓ Ready (ffmpeg + yt-dlp installed)'; }
+      const t = res.tools;
+      const missing = ['ffmpeg', 'ffprobe', 'ytDlp'].filter((k) => !t[k]);
+      if (missing.length) {
+        cls = 'status-error';
+        text = '✗ Missing: ' + missing.join(', ').replace('ytDlp', 'yt-dlp');
+      } else if (!t.youtubeReady) {
+        // Core pipeline works (HLS/kisskh), but YouTube needs a JS runtime for the
+        // n-challenge — Deno ≥2.3 or Node ≥22. Don't claim full readiness.
+        cls = 'status-warn';
+        const rt = t.jsRuntime ? `${t.jsRuntime} ${t.jsRuntimeVersion} too old` : 'no JS runtime';
+        text = `⚠ Ready for HLS sites (yt-dlp ${t.ytDlpVersion || '?'}). YouTube needs Deno — ${rt}. Install Deno, then re-run install.sh.`;
+      } else {
+        cls = 'status-ok';
+        text = `✓ Ready — yt-dlp ${t.ytDlpVersion}, ${t.jsRuntime} ${t.jsRuntimeVersion} (YouTube + HLS)`;
+      }
     }
   } catch (e) {
     cls = 'status-error'; text = '✗ ' + e.message;

@@ -22,7 +22,12 @@ delete their contents anytime.
 
 - **Node.js 18+** (uses the built-in `fetch`/`FormData`/`Blob` — nothing to `npm install`)
 - **ffmpeg** (+ `ffprobe`) — `apt install ffmpeg` / `brew install ffmpeg`
-- **yt-dlp** — `pip install -U yt-dlp` (or the standalone binary on your PATH)
+- **yt-dlp** — installed *by* `install.sh`, which downloads the latest official
+  standalone binary into `bin/` and pins it. Do **not** rely on the apt/distro
+  `yt-dlp`; it's usually too old to fetch YouTube. `bin/yt-dlp -U` self-updates it.
+- **Deno** (for YouTube only) — `install.sh` installs it if missing. YouTube's
+  n-challenge needs an external JS runtime (Deno ≥2.3, or Node ≥22); HLS/DASH
+  sites don't. yt-dlp auto-detects Deno, so nothing else to configure.
 
 Linux and macOS. (On Windows, register the manifest under
 `HKCU\Software\...\NativeMessagingHosts\com.dramadrill.tutor` by hand.)
@@ -38,9 +43,11 @@ Linux and macOS. (On Windows, register the manifest under
    ```
 
    This registers the helper for any Chrome/Chromium/Brave/Edge it finds under
-   your user config, pinning the `node` binary currently on your PATH. No sudo.
+   your user config, downloads a fresh `yt-dlp` into `bin/`, installs Deno if
+   missing, and pins the absolute `node`/`yt-dlp`/`deno` paths into `host.sh`
+   (Chrome launches the host with a minimal PATH, so pinning is required). No sudo.
 3. Reload the extension and click **Check** on its Setup tab — it should report
-   *Ready (ffmpeg + yt-dlp installed)*.
+   *Ready — yt-dlp <version>, deno <version> (YouTube + HLS)*.
 
 Re-running `install.sh` is safe (e.g. after the extension ID changes on reinstall).
 

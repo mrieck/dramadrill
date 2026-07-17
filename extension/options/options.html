@@ -41,6 +41,7 @@
       --btn-hover-bg: #ebe7e0;
       --status-ok: #16a34a;
       --status-error: #dc2626;
+      --status-warn: #b45309;
       --acc-good-bg: #dcfce7; --acc-good-text: #15803d;
       --acc-mid-bg: #fef3c7;  --acc-mid-text: #b45309;
       --acc-bad-bg: #fee2e2;  --acc-bad-text: #b91c1c;
@@ -76,6 +77,7 @@
       --btn-hover-bg: #252540;
       --status-ok: #4ade80;
       --status-error: #f87171;
+      --status-warn: #fbbf24;
       --acc-good-bg: #052e16; --acc-good-text: #4ade80;
       --acc-mid-bg: #2d2400;  --acc-mid-text: #fbbf24;
       --acc-bad-bg: #2d0a0a;  --acc-bad-text: #f87171;
@@ -239,6 +241,7 @@
     .status-msg { font-size: 12px; margin-top: 8px; height: 16px; }
     .status-ok { color: var(--status-ok); }
     .status-error { color: var(--status-error); }
+    .status-warn { color: var(--status-warn); }
     .status-info { color: var(--accent); }
 
     .section-header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
@@ -484,14 +487,14 @@
         <div class="step-num">2</div>
         <div class="step-body">
           <h3>Install the native helper <span style="color:var(--text-muted);font-weight:400">— required</span></h3>
-          <p>yt-dlp + ffmpeg + Whisper run outside the browser, so this must be installed once. Requires <b>Node.js 18+</b> on <b>Linux or macOS</b>.</p>
+          <p>yt-dlp + ffmpeg + Whisper run outside the browser, so this must be installed once. Requires <b>Node.js 18+</b> and <b>ffmpeg</b> on <b>Linux or macOS</b>. The installer fetches a current <b>yt-dlp</b> and installs <b>Deno</b> (YouTube needs an up-to-date yt-dlp plus a JS runtime — a distro/apt yt-dlp is too old and will fail).</p>
 
           <p style="margin-top:10px">Your extension ID:</p>
           <div class="cmd"><code id="ext-id">…</code><button class="btn" id="copy-ext-id">Copy</button></div>
 
           <p style="margin-top:10px">From the repo's <code>native-host/</code> folder, run:</p>
           <div class="cmd"><code id="install-cmd">…</code><button class="btn" id="copy-cmd">Copy</button></div>
-          <p class="hint">e.g. <code>cd dramadrill/native-host &amp;&amp; ./install.sh &lt;id&gt;</code>. The installer registers the helper and checks for ffmpeg + yt-dlp. Re-running is safe. After it finishes, reload the extension.</p>
+          <p class="hint">e.g. <code>cd dramadrill/native-host &amp;&amp; ./install.sh &lt;id&gt;</code>. The installer registers the helper, downloads a fresh yt-dlp, and installs Deno if missing. Re-running is safe (and re-fetches the latest yt-dlp). After it finishes, reload the extension.</p>
 
           <div class="field" style="margin:16px 0 0">
             <label>Helper status</label>
